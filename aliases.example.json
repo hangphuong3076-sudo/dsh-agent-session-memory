@@ -1,0 +1,11 @@
+{
+  "groups": [
+    ["幻灯片", "ppt", "slides"]
+  ],
+  "one_way": {
+    "svg": ["scalable vector graphics"]
+  },
+  "stopwords": [
+    "示例停用词"
+  ]
+}

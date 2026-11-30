@@ -1,6 +1,6 @@
 {
   "name": "dsh-agent-session-memory",
-  "version": "0.8.2",
+  "version": "0.9.0",
   "description": "跨 Agent 会话汇总、全文检索与方案比较",
   "private": true,
   "type": "module",
@@ -20,6 +20,7 @@
     "nightly.py",
     "comparison.py",
     "session_search.py",
+    "aliases.example.json",
     "dictionary.sqlite",
     "DICTIONARY-LICENSE.txt",
     "search-worker.js",

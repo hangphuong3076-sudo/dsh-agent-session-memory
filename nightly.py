@@ -1,15 +1,92 @@
 """Offline daily reports. All day boundaries use UTC+8."""
 from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
+from functools import lru_cache
 from hashlib import sha256
 from io import BytesIO
 import json
 import os
 from pathlib import Path
 import re
+import sqlite3
+from contextlib import closing
+
+from session_search import load_aliases
 
 BEIJING=timezone(timedelta(hours=8))
 VERSION='extract-v1/tfidf-lsa-v1'
+HAN=r'[\u3400-\u9fff]'
+WORD=r'[a-z][a-z0-9_+.-]*'
+TOP_STOPWORDS=frozenset("""
+这个 一下 可以 我们 你 我 的 了 一个 什么 怎么 现在 然后 如果 因为 所以 还是 就是 没有
+不是 这样 那个 这些 那些 自己 时候 需要 进行 已经 还有 比较 可能 应该 这里 那里 而且 并且
+但是 一些 很多 非常 是否 其中 以及 使用 用来 今天 目前 之后 之前 谢谢
+好的 对了 这种 那种 每个 有些 一直 只是
+the and for to of in is it this that you i we be with on as are can a an
+""".split())
+
+
+@lru_cache(maxsize=1)
+def dictionary_terms():
+    path=Path(__file__).with_name('dictionary.sqlite')
+    with closing(sqlite3.connect(path.as_uri()+'?mode=ro&immutable=1',uri=True)) as lex:
+        return frozenset(word for (word,) in lex.execute('SELECT term FROM lex')
+                         if re.fullmatch(HAN+r'{2,8}',word))
+
+
+def report_top_terms(db,day):
+    start=datetime.combine(date.fromisoformat(day),datetime.min.time(),BEIJING)
+    bounds=(int(start.timestamp()*1000),int((start+timedelta(days=1)).timestamp()*1000))
+    rows=db.execute("""SELECT s.sid,m.body FROM messages m JOIN catalog_v5 s ON s.path=m.path
+        WHERE m.occurred>=? AND m.occurred<? AND m.role='user'""",bounds)
+    alias_groups,_,local_stopwords=load_aliases()
+    vocabulary=set(dictionary_terms())
+    vocabulary.update(word for group in alias_groups for word in group
+                      if isinstance(word,str) and re.fullmatch(HAN+r'{2,8}',word))
+    stopwords=TOP_STOPWORDS|{word.casefold() for word in local_stopwords}
+    bodies={}
+    for sid,body in rows:
+        body=re.sub(r'<system-reminder\b[^>]*>.*?(?:</system-reminder\s*>|$)', '', body,
+                    flags=re.I|re.S)
+        body=re.sub(r'<automation_system_reminder\b[^>]*>.*?(?:</automation_system_reminder\s*>|$)', '', body,
+                    flags=re.I|re.S)
+        body=re.sub(r'</?[a-z][a-z0-9_-]*(\s[^<>]*)?>', '', body, flags=re.I)
+        normalized=' '.join(body.split())
+        bodies.setdefault(normalized,[body,set()])[1].add(sid)
+    counts={}
+    sessions={}
+    for body,sids in bodies.values():
+        text=body
+        prose=[]
+        fenced=False
+        for line in text.splitlines():
+            if line.lstrip().startswith(('```','~~~')):
+                fenced=not fenced
+            elif not fenced:
+                prose.append(line)
+        text='\n'.join(prose)[:2000].casefold()
+        found=set()
+        for match in re.finditer(HAN+'+|'+WORD,text):
+            token=match.group()
+            if token[0].isascii():
+                if len(token)>=2 and token not in stopwords:
+                    found.add(token)
+                continue
+            offset=0
+            while offset<len(token):
+                word=next((token[offset:offset+size] for size in range(min(8,len(token)-offset),1,-1)
+                           if token[offset:offset+size] in vocabulary),None)
+                if word:
+                    if word not in stopwords:
+                        found.add(word)
+                    offset+=len(word)
+                else:
+                    offset+=1
+        for word in found:
+            counts[word]=counts.get(word,0)+1
+            sessions.setdefault(word,set()).update(sids)
+    return [dict(term=word,count=count,sessions=len(sessions[word]))
+            for word,count in sorted(counts.items(),key=lambda item:(-item[1],item[0]))[:10]]
 
 
 def ensure_schema(db):
@@ -208,7 +285,7 @@ def list_reports(db):
 def read_report(db,day):
     r=db.execute('SELECT reports,coverage FROM daily_content JOIN daily_runs USING(day) WHERE day=?',(day,)).fetchone()
     if not r:raise ValueError('该日期的日报尚未生成')
-    return dict(reports=json.loads(r[0]),coverage=json.loads(r[1]))
+    return dict(reports=json.loads(r[0]),coverage=json.loads(r[1]),top_terms=report_top_terms(db,day))
 
 
 def vector_search(db,query,tokenize,day=None,groups=None,sort="relevance"):
@@ -254,4 +331,3 @@ def read_evidence(db,sid,reference):
         return dict(role=r[0],text=r[1][:450]) if r else None
     return dict(text=row['body'],role=row['role'],time=row['occurred'],framework=row['framework'],title=row['title'],
                 previous=neighbor(True),following=neighbor(False))
-

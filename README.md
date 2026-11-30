@@ -10,22 +10,24 @@
 
 ## 怎么用
 
-1. **找会话。** 在 Harness 侧栏打开「会话汇总」，输入关键词或一句描述，按相关度、最新或最早排序。结果显示客户端和项目，同一会话的多处命中可以展开。
+1. **找会话。** 在 Harness 侧栏打开「会话汇总」，输入关键词或一句描述，按相关度、最新或最早排序，也可按来源筛选；检索和比较候选使用同一筛选。结果显示客户端和项目，同一会话的多处命中可以展开。
 2. **选原话。** 点「浏览全部分段」，按语义相关度找局部细节，或按原文顺序查看上下文。可以跨页勾选，再复制带会话、消息引用和字符位置的 Markdown。
 3. **比较方案。** 在「比较方案」里选两个会话，对照用户要求、助手方案和依据。条件变更由规则提示，点回双方原话后再判断。也可以在 Harness 新聊天里让 Agent 先列候选，再按序号选。
 4. **读日报。** 首页先展示已保存的日报和截止时间。平时按需手动刷新；Harness 保持运行时，默认北京时间 23:00 按项目整理当天发言，关掉插件面板也能执行。宿主退出或休眠期间错过的任务会在后续运行时补算。
 
 ## 安装与首次使用
 
-适用环境为 Windows、DeepSeek Harness 桌面版、可从 PATH 启动的 64 位 Python。建议使用 Python 3.11 或 3.12。到 Release 下载 `dsh-agent-session-memory-0.8.2.tgz`，在下载目录打开 PowerShell，运行：
+适用环境为 Windows、DeepSeek Harness 桌面版、可从 PATH 启动的 64 位 Python。建议使用 Python 3.11 或 3.12。到 Release 下载 `dsh-agent-session-memory-0.9.0.tgz`，在下载目录打开 PowerShell，运行：
 
 ```powershell
-dsh plugin --profile desktop add --offline .\dsh-agent-session-memory-0.8.2.tgz
+dsh plugin --profile desktop add --offline .\dsh-agent-session-memory-0.9.0.tgz
 $pluginDir = Join-Path $env:USERPROFILE '.dsh\profiles\desktop\node_modules\dsh-agent-session-memory'
 python -m pip install -r (Join-Path $pluginDir 'requirements.txt')
 ```
 
 如果找不到 `dsh`，用 Harness 安装目录内的 `resources\runtime\cli\bin\dsh.cmd` 替代命令名。完全退出再打开 Harness，点击「会话汇总 → 手动刷新」即可建立自己的索引。基础检索支持关键词、近似拼写及中英词典扩展。
+
+个人词表仅在本机 `<store>/aliases.json` 读取；默认位置是 `%LOCALAPPDATA%\AgentSessionMemory\aliases.json`，设置 `AGENT_MEMORY_DIR` 后则位于该目录。文件可包含 `groups`（对称同义词组）、`one_way`（单向扩展）和 `stopwords`（日报停用词），均为可选字段；结构示例见 [aliases.example.json](aliases.example.json)。个人词表不会上传，也不包含在插件包中。
 
 **首次启用语义检索**时，在同一 PowerShell 窗口执行：
 
@@ -40,6 +42,8 @@ python -m pip install -r (Join-Path $pluginDir 'requirements.txt')
 ![本机检索流程：桌面会话按发言切分，片段和位置写入本机索引，查询返回可定位的原话。](docs/search-flow.svg)
 
 - **按来源读取。** 适配 DeepSeek Harness、Codex、Claude Code、Kimi Code、WorkBuddy、ZCode、玻尔、Pi、OpenClaw、ChatLab、EvoScientist 和 ChatGPT 的本地导出。项目依据来自会话目录或项目标记，也可手动归类。ChatGPT 需要先导出到本机。
+- **记录工具操作。** 侧栏会话原文中可展开查看 DeepSeek Harness、Codex、Kimi Code、Claude Code、WorkBuddy、OpenClaw、Pi、ChatLab、EvoScientist、玻尔 Bohrium 和 ZCode 的操作与目标。Codex 工具输出不会被解码，因此不提供失败标记。
+- **当天高频词。** 晚间汇总按用户消息统计当天 Top 10 词；每条消息对同一词最多计一次，并显示涉及会话数。点击词条可检索日报摘录。
 - **按发言切分。** 每条非空用户发言、助手回复和导入文档都参与索引。长消息优先在句末或换行处切开，相邻段保留约 16 个 token 的重叠。相同文本可复用向量，每次出现仍各自保留消息引用和字符偏移。
 - **按问题检索。** 精确编号适合直接查关键词，跨语言描述可以结合词典、全文检索与可选 MiniLM 相似度。先按会话聚合，再看命中段。日报另用规则抽取原句和本地 TF-IDF／LSA 检索，便于逐条核对。
 
@@ -88,4 +92,3 @@ $python = Join-Path $env:USERPROFILE '.dsh\storages\agent-session-memory\minilm-
 | [tt-a1i · Archify](https://github.com/tt-a1i/archify) | 用于绘制 README 的本地检索流程图。 |
 
 **本项目独立实现**桌面来源适配、项目归类、晚间日报、原话引用、会话级结果聚合、两段方案对比与跨页选段。sessionFlow 和 zotero-vectorize 对这里的影响是产品与检索设计；运行插件无需安装这两个项目。
-

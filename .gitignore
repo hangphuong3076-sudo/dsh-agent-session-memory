@@ -7,6 +7,7 @@
 !/DICTIONARY-LICENSE.txt
 !/README.md
 !/archives.py
+!/aliases.example.json
 !/benchmarks/recall.py
 !/build_dictionary.py
 !/client.js

@@ -74,11 +74,14 @@ export function apply(ctx, config = {}) {
             return Response.json(await manualRun)
           }
           if (!['classify','import_chatgpt','register_archive','pair_search','pair_compare','latest_pair'].includes(body.op)) throw new Error('不支持此操作')
+          if (body.op==='pair_search' && body.framework!==undefined && typeof body.framework!=='string') throw new Error('来源框架无效')
           args = body
         } else if (query.has('reports')) {
           args = {op:'reports'}
         } else if (query.has('report')) {
           args = {op:'report',day:query.get('report')}
+        } else if (query.has('operations')) {
+          args={op:'operations',session:query.get('operations'),offset:Number(query.get('offset') || 0)}
         } else if (query.has('vectors')) {
           args = {op:'vectors',sort:query.get('sort') || 'relevance',query:query.get('vectors'),day:query.get('day') || null}
         } else if (query.has('segments')) {
@@ -152,4 +155,3 @@ function registerTools(ctx, call) {
     return () => dispose.forEach(fn => fn())
   })
 }
-

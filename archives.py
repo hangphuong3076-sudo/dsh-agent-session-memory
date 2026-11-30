@@ -44,11 +44,16 @@ def sync_folders(db,coverage,store):
                 key='chatgpt://md-'+ident if source=='chatgpt' else source+'+md://'+ident
                 prior=db.execute('SELECT stamp FROM sources WHERE path=?',(key,)).fetchone()
                 total+=1
-                if prior and prior[0]==stamp:continue
+                if prior and prior[0]==stamp:
+                    op_stamp=db.execute('SELECT stamp FROM operation_sources WHERE path=?',(key,)).fetchone()
+                    if not op_stamp or op_stamp[0]!=stamp:
+                        from memory import store_operations
+                        with db:
+                            store_operations(db,key,stamp,[])
+                    continue
                 body=f.read_text(encoding='utf-8-sig')
                 title=next((l[2:].strip() for l in body.splitlines()[:4] if l.startswith('# ')),f.stem)
-                store(db,key,stamp,source+':md-'+ident,'',title,int(stat.st_mtime*1000),[('file','document',body)] if body.strip() else [])
+                store(db,key,stamp,source+':md-'+ident,'',title,int(stat.st_mtime*1000),[('file','document',body)] if body.strip() else [],[])
             note=f'{raw} · {total} 份 Markdown'
         except (OSError,UnicodeError,ValueError) as exc:note=f'{raw} · 读取失败：{exc}'
         coverage[source]='；'.join(filter(None,[coverage.get(source),note]))
-

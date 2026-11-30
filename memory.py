@@ -93,15 +93,33 @@ def read_session(path):
                 msg = data.get("message") or {}
                 tool, target = calls.get(msg.get("toolCallId") or data.get("callId"), (None, ""))
                 if tool and not tool.startswith("memory_"):
-                    operations.append(dict(tool=tool, target=target, time=when,
-                                           reported_error=bool(data.get("error") or msg.get("isError"))))
+                    error=msg.get("isError")
+                    if not isinstance(error,bool):
+                        error=data.get("error")
+                    if not isinstance(error,bool):
+                        error=True if data.get("error") else None
+                    operations.append(dict(tool=tool,target=target,time=when,reported_error=error))
     return meta, rows, operations
+
+
+def store_operations(db,path,stamp,operations):
+    db.execute('DELETE FROM operations WHERE path=?',(path,))
+    db.executemany('INSERT INTO operations VALUES(?,?,?,?,?,?)',
+        [(path,i,op['tool'],op.get('target',''),op.get('time',0),op.get('reported_error'))
+         for i,op in enumerate(operations)])
+    db.execute('INSERT OR REPLACE INTO operation_sources VALUES(?,?)',(path,stamp))
 
 
 def connect(path):
     path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(path, timeout=120)
     db.row_factory = sqlite3.Row
+    db.executescript("""
+    CREATE TABLE IF NOT EXISTS operations(path TEXT,seq INTEGER,tool TEXT,target TEXT,time INTEGER,reported_error INTEGER NULL,
+        PRIMARY KEY(path,seq));
+    CREATE INDEX IF NOT EXISTS ops_by_path ON operations(path);
+    CREATE TABLE IF NOT EXISTS operation_sources(path TEXT PRIMARY KEY,stamp TEXT);
+    """)
     if db.execute("SELECT 1 FROM sqlite_master WHERE name='summary_snapshot'").fetchone():
         return db
     db.executescript("""
@@ -139,12 +157,15 @@ def files(root):
 
 def clear_source(db, path):
     db.execute("DELETE FROM idx WHERE rowid IN (SELECT id FROM messages WHERE path=?)", (path,))
+    db.execute("DELETE FROM operations WHERE path=?",(path,))
+    db.execute("DELETE FROM operation_sources WHERE path=?",(path,))
     db.execute("DELETE FROM messages WHERE path=?", (path,))
     db.execute("DELETE FROM sources WHERE path=?", (path,))
 
 
 def refresh(db, root):
     known = dict(db.execute("SELECT path,stamp FROM sources WHERE instr(path,'://')=0"))
+    operation_stamps=dict(db.execute("SELECT path,stamp FROM operation_sources WHERE instr(path,'://')=0"))
     paths = files(root)
     failed = 0
     with db:
@@ -155,25 +176,32 @@ def refresh(db, root):
         try:
             stat = path.stat()
             stamp = f"{stat.st_mtime_ns}:{stat.st_size}"
-            if known.get(name) == stamp:
+            changed=known.get(name)!=stamp
+            operations_changed=operation_stamps.get(name)!=stamp
+            if not changed and not operations_changed:
                 continue
-            meta, rows, _ = read_session(path)
+            meta, rows, operations = read_session(path)
             if not meta.get("id") and rows:
                 raise ValueError("missing session header")
-            title = meta.get("title") or next((r["text"][:100] for r in rows if r["role"] == "user"), "")
-            cwd = str(meta.get("cwd") or "")
-            with db:
-                clear_source(db, name)
-                db.execute("INSERT INTO sources VALUES(?,?,?,?,?,?)",
-                           (name, stamp, meta.get("id"), cwd, title, max((r["time"] or 0 for r in rows), default=0)))
-                for r in rows:
-                    rowid = db.execute("INSERT INTO messages(path,ref,role,body,occurred) VALUES(?,?,?,?,?)",
-                                       (name,r["reference"],r["role"],r["text"],r["time"] or None)).lastrowid
-                    db.execute("INSERT INTO idx(rowid,words) VALUES(?,?)", (rowid," ".join(terms(r["text"]))))
-                if rows:
-                    rowid = db.execute("INSERT INTO messages(path,ref,role,body) VALUES(?,?,?,?)",
-                                       (name,"","metadata",title+" "+cwd)).lastrowid
-                    db.execute("INSERT INTO idx(rowid,words) VALUES(?,?)",(rowid," ".join(terms(title+" "+cwd))))
+            if changed:
+                title = meta.get("title") or next((r["text"][:100] for r in rows if r["role"] == "user"), "")
+                cwd = str(meta.get("cwd") or "")
+                with db:
+                    clear_source(db, name)
+                    db.execute("INSERT INTO sources VALUES(?,?,?,?,?,?)",
+                               (name, stamp, meta.get("id"), cwd, title, max((r["time"] or 0 for r in rows), default=0)))
+                    for r in rows:
+                        rowid = db.execute("INSERT INTO messages(path,ref,role,body,occurred) VALUES(?,?,?,?,?)",
+                                           (name,r["reference"],r["role"],r["text"],r["time"] or None)).lastrowid
+                        db.execute("INSERT INTO idx(rowid,words) VALUES(?,?)", (rowid," ".join(terms(r["text"]))))
+                    if rows:
+                        rowid = db.execute("INSERT INTO messages(path,ref,role,body) VALUES(?,?,?,?)",
+                                           (name,"","metadata",title+" "+cwd)).lastrowid
+                        db.execute("INSERT INTO idx(rowid,words) VALUES(?,?)",(rowid," ".join(terms(title+" "+cwd))))
+                    store_operations(db,name,stamp,operations)
+            else:
+                with db:
+                    store_operations(db,name,stamp,operations)
         except (OSError, ValueError, UnicodeError, zstandard.ZstdError):
             failed += 1
     coverage={"files": len(paths), "unreadable_files": failed,
@@ -232,7 +260,7 @@ def selection(db, chat, args):
     if source["framework"] != "dsh":
         rows=[dict(reference=r["ref"],role=r["role"],text=r["body"]) for r in db.execute(
             "SELECT ref,role,body FROM messages WHERE path=? AND role!='metadata' ORDER BY id",(source["path"],))]
-        meta,operations={"id":sid},[]
+        meta={"id":sid}
     else:
         meta, rows, operations = read_session(Path(source["path"]))
     if meta.get("id") != sid:
@@ -249,6 +277,12 @@ def selection(db, chat, args):
                     quote=target["text"][offset:offset+3000],offset=offset,total_chars=len(target["text"]),
                     nearby=[dict(role=r["role"],reference=r["reference"],quote=r["text"][:350])
                             for r in rows[max(0,index-1):index]+rows[index+1:index+2]])
+    operation_count=db.execute('SELECT count(*) FROM operations WHERE path=?',(source['path'],)).fetchone()[0]
+    recent_operations=[dict(tool=r['tool'],target=r['target'],time=r['time'],
+                            reported_error=None if r['reported_error'] is None else bool(r['reported_error']))
+                       for r in db.execute(
+        'SELECT tool,target,time,reported_error FROM operations WHERE path=? ORDER BY seq DESC LIMIT 8',(source['path'],))]
+    recent_operations.reverse()
     with db:
         db.execute("UPDATE choices SET selected=? WHERE chat=?", (sid,chat))
     words = set(terms(state["query"]))
@@ -265,10 +299,11 @@ def selection(db, chat, args):
         if hit and any(r['reference']==hit['reference'] and r['text'].startswith(hit['quote'],hit['offset']) for r in rows):
             evidence.insert(0,dict(hit,kind='语义相关原段'))
     return dict(session=sid,framework=names(db)[source["framework"]],project=source["cwd"],title=source["title"],evidence=evidence,
-                recent_operations=operations[-8:],guidance=("在选中项目下核对现有文件与未完成事项，然后按用户要求继续开发。" if source["cwd"] else "来源未提供工作目录。继续开发前请用户指定项目路径。"))
+                recent_operations=recent_operations,operation_count=operation_count,
+                guidance=("在选中项目下核对现有文件与未完成事项，然后按用户要求继续开发。" if source["cwd"] else "来源未提供工作目录。继续开发前请用户指定项目路径。"))
 
 
-def store_external(db,path,stamp,sid,cwd,title,updated,rows):
+def store_external(db,path,stamp,sid,cwd,title,updated,rows,operations=None,operation_stamp=None):
     with db:
         clear_source(db,path)
         db.execute("INSERT INTO sources VALUES(?,?,?,?,?,?)",(path,stamp,sid,cwd,title,updated))
@@ -279,6 +314,21 @@ def store_external(db,path,stamp,sid,cwd,title,updated,rows):
             mid=db.execute("INSERT INTO messages(path,ref,role,body,occurred) VALUES(?,?,?,?,?)",
                            (path,reference,role,body,occurred)).lastrowid
             db.execute("INSERT INTO idx(rowid,words) VALUES(?,?)",(mid,' '.join(terms(body))))
+        store_operations(db,path,operation_stamp or stamp,operations or [])
+
+
+def source_operations(db,sid,offset=0):
+    if type(offset) is not int or offset<0:
+        raise ValueError('无效的分页位置')
+    source=db.execute('SELECT path FROM catalog_v5 WHERE sid=?',(sid,)).fetchone()
+    if not source:
+        raise ValueError('会话已移出索引，请刷新后重试')
+    total=db.execute('SELECT count(*) FROM operations WHERE path=?',(source['path'],)).fetchone()[0]
+    rows=db.execute('SELECT time,tool,target,reported_error FROM operations WHERE path=? ORDER BY seq DESC LIMIT 21 OFFSET ?',
+                    (source['path'],offset)).fetchall()
+    return dict(operations=[dict(time=r['time'],tool=r['tool'],target=r['target'],
+                                 reported_error=None if r['reported_error'] is None else bool(r['reported_error']))
+                            for r in rows[:20]],total=total,more=len(rows)>20)
 
 
 def project_root_finder():
@@ -397,7 +447,11 @@ def dispatch(args, db, root):
     if args["op"] == "pair_search":
         query=args["query"].strip()
         if not terms(query):raise ValueError("请输入可检索的关键词")
-        return ranked(db,"",query,15,names(db),terms,args.get("sort","relevance"),args.get("offset",0),args.get("grouped") is True)
+        framework=args.get('framework')
+        if framework is not None and not isinstance(framework,str):
+            raise ValueError('来源框架无效')
+        return ranked(db,"",query,15,names(db),terms,args.get("sort","relevance"),
+                      args.get("offset",0),args.get("grouped") is True,framework)
     if args["op"] == "pair_compare":
         return compare(db,args["a"],args["b"],args.get("query",""),terms,project_root_finder())
     if args["op"] == "latest_pair":
@@ -411,6 +465,8 @@ def dispatch(args, db, root):
         return dict(list_reports(db),frameworks=names(db),minilm=minilm.coverage(db))
     if args["op"] == "report":
         return read_report(db,args["day"])
+    if args["op"] == "operations":
+        return source_operations(db,args["session"],args.get("offset",0))
     if args["op"] == "vectors":
         return vector_search(db,args["query"],terms,args.get("day"),concepts(db,args["query"],terms),args.get("sort","relevance"))
     if args["op"] == "evidence":

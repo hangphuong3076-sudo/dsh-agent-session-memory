@@ -4,31 +4,65 @@ from contextlib import closing
 from difflib import get_close_matches
 from math import log1p
 from pathlib import Path
+import json
 import re
 import sqlite3
 import unicodedata
 import minilm
 
-TOPICS = (
-    ('玻尔', 'bohrium'), ('周赛', 'weekly challenge', 'weekly competition', 'weekly contest'),
-    ('ppt', 'pptx', 'powerpoint', 'presentation', 'presentations', 'slide deck', 'slides', '汇报', '幻灯片', '演示文稿'),
-    ('skill', 'skills', '技能'), ('优化', '改进', '提升', '优化器', 'optimize', 'optimise', 'optimization', 'improve', 'improvement'),
-    ('版式','排版','版面','layout','typesetting'), ('论文','学术论文','research paper','paper','manuscript'),
-    ('比赛','赛题','竞赛','比赛题','competition','contest','challenge'), ('产品', 'product'), ('离线', 'offline'), ('索引', 'index', 'indexing'),
-)
-ALIASES = {word: group for group in TOPICS for word in group}
 STOP = {'上次','那个','后来','之前','当时','的','有关','关于','中','和','了','请','我','进行','the','of','a','for','in','and','to'}
 HAN = r'[\u3400-\u9fff]'
+_ALIAS_CACHE = None
+
+
+def load_aliases():
+    global _ALIAS_CACHE
+    path = minilm.store() / 'aliases.json'
+    try:
+        stamp = path.stat().st_mtime_ns
+    except FileNotFoundError:
+        _ALIAS_CACHE = (str(path), None, (), {}, ())
+        return (), {}, ()
+    except OSError as exc:
+        raise ValueError(f'无法读取个人词表文件：{path}（{exc}）') from exc
+    if _ALIAS_CACHE and _ALIAS_CACHE[:2] == (str(path), stamp):
+        return _ALIAS_CACHE[2:]
+    try:
+        payload = json.loads(path.read_text(encoding='utf-8'))
+        if not isinstance(payload, dict):
+            raise TypeError('顶层必须是对象')
+        groups = payload.get('groups', [])
+        one_way = payload.get('one_way', {})
+        stopwords = payload.get('stopwords', [])
+        if not isinstance(groups, list) or any(not isinstance(group, list) or
+                any(not isinstance(word, str) for word in group) for group in groups):
+            raise TypeError('groups 必须是字符串数组组成的数组')
+        if not isinstance(one_way, dict) or any(not isinstance(key, str) or
+                not isinstance(words, list) or any(not isinstance(word, str) for word in words)
+                for key, words in one_way.items()):
+            raise TypeError('one_way 必须是字符串键到字符串数组的对象')
+        if not isinstance(stopwords, list) or any(not isinstance(word, str) for word in stopwords):
+            raise TypeError('stopwords 必须是字符串数组')
+    except (OSError, UnicodeError, json.JSONDecodeError, TypeError) as exc:
+        raise ValueError(f'个人词表格式无效：{path}（{exc}）') from exc
+    _ALIAS_CACHE = (str(path), stamp, groups, one_way, stopwords)
+    return groups, one_way, stopwords
 
 
 def concepts(db, query, tokenize):
     groups = {}
     dictionary = Path(__file__).with_name('dictionary.sqlite')
+    alias_groups, one_way, _ = load_aliases()
+    aliases = {}
+    for group in alias_groups:
+        for word in group:
+            values = aliases.setdefault(word, [])
+            values.extend(item for item in group if item not in values)
+    alias_vocabulary = list(dict.fromkeys([*aliases, *one_way]))
     with closing(sqlite3.connect(dictionary.as_uri()+'?mode=ro&immutable=1',uri=True)) as lex:
         def expand(word):
-            if word in ('比赛','竞赛','比赛题','competition','contest'):return (*ALIASES[word],'周赛','weekly challenge')
-            if word in ALIASES:
-                return ALIASES[word]
+            if word in aliases or word in one_way:
+                return tuple(dict.fromkeys([*aliases.get(word, ()), *one_way.get(word, ())]))
             return [r[0] for r in lex.execute('SELECT translation FROM lex WHERE term=? ORDER BY length(translation),translation LIMIT 8',(word,))]
 
         text = unicodedata.normalize('NFKC',query).casefold()
@@ -67,7 +101,7 @@ def concepts(db, query, tokenize):
                         db.execute('CREATE VIRTUAL TABLE IF NOT EXISTS temp.search_vocab USING fts5vocab(main,idx,row)')
                         prefix=word[:2]
                         vocab=[r[0] for r in db.execute('SELECT term FROM search_vocab WHERE term>=? AND term<? AND length(term) BETWEEN ? AND ? ORDER BY doc DESC LIMIT 1000',(prefix,prefix+'{',len(word)-2,len(word)+2))]
-                        corrected=get_close_matches(word,[*ALIASES,*vocab],n=1,cutoff=.78)
+                        corrected=get_close_matches(word,[*alias_vocabulary,*vocab],n=1,cutoff=.78)
                         if corrected:
                             translated=[corrected[0],*expand(corrected[0])]
                 groups.setdefault(word,tuple(dict.fromkeys([word,*translated])))
@@ -136,10 +170,17 @@ def locations(db,sid,query,offset,tokenize):
     return dict(hits=hits,total=total)
 
 
-def ranked(db,chat,query,limit,labels,tokenize,sort='relevance',offset=0,grouped=False):
+def ranked(db,chat,query,limit,labels,tokenize,sort='relevance',offset=0,grouped=False,framework=None):
     if sort not in ('relevance','newest','oldest') or type(offset) is not int or offset<0:
         raise ValueError('排序或分页位置无效')
-    rows={r['path']:r for r in db.execute('SELECT path,sid,cwd,title,updated,framework FROM catalog_v5 WHERE sid<>?',(chat,))}
+    if framework is not None and not isinstance(framework, str):
+        raise ValueError('来源框架无效')
+    sql='SELECT path,sid,cwd,title,updated,framework FROM catalog_v5 WHERE sid<>?'
+    args=[chat]
+    if framework is not None:
+        sql+=' AND framework=?'
+        args.append(framework)
+    rows={r['path']:r for r in db.execute(sql,args)}
     groups,literal=search_terms(db,query,tokenize) if query else ({},'')
     pattern=location_pattern(groups)
     scores=Counter()
