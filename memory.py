@@ -1,6 +1,5 @@
 """Local DeepSeek Harness desktop session retrieval. Payload and replies are UTF-8 JSON."""
 import contextlib
-import hashlib
 import io
 import json
 import os
@@ -8,26 +7,37 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
+import time
 
 from datetime import datetime, timedelta
-from session_search import ranked, concepts, locations
-import minilm
-import zstandard
-from nightly import BEIJING, ensure_schema, run_due, list_reports, read_report, vector_search, read_evidence
-from comparison import compare
-from archives import names, register, sync_folders
-from extra_sources import DETECTED
-from native_sources import sync_native
-from origins import FRAMEWORKS, sync_zcode, import_chatgpt
+_vendor=Path(__file__).resolve().parent/'vendor'
+_common=_vendor/'common'
+if _common.is_dir() and str(_common) not in sys.path:
+    sys.path.append(str(_common))
+if sys.platform=='win32' and sys.version_info[:2]==(3,12) and 'AMD64' in sys.version:
+    folder=_vendor/'cp312-win_amd64'
+    if folder.is_dir() and str(folder) not in sys.path:
+        sys.path.append(str(folder))
+
+import index_store
+import personal_vocab
+from evidence import read_evidence
+from index_store import terms, ref, connect, store_operations
 
 
-def terms(text):
-    result = []
-    for word in re.findall(r"[a-z0-9_]+|[\u3400-\u9fff]+", text.casefold()):
-        if "\u3400" <= word[0] <= "\u9fff" and len(word) > 1:
-            result.extend(word[i:i + 2] for i in range(len(word) - 1))
-        else:
-            result.append(word)
+def names(db):
+    result = {
+        'dsh': 'DeepSeek Harness', 'codex': 'Codex', 'kimi': 'Kimi Code',
+        'workbuddy': 'WorkBuddy', 'claude': 'Claude Code', 'bohrium': '玻尔 Bohrium',
+        'pi': 'Pi', 'openclaw': 'OpenClaw', 'chatlab': 'ChatLab',
+        'evoscientist': 'EvoScientist', 'zcode': 'ZCode', 'chatgpt': 'ChatGPT',
+        'trae': 'Trae CN', 'kimi-desktop': 'Kimi 桌面版', 'chatbox': 'Chatbox',
+        'antigravity': 'Antigravity', 'alma': 'Alma', 'hive': 'Hive',
+        'doubao': '豆包', 'devin': 'Devin', 'mira': 'Mira Science',
+        'multica': 'Multica', 'cline': 'Cline', 'gemini': 'Gemini',
+        'qwen': 'Qwen Code', 'stepfun': '阶跃桌面版',
+    }
+    result.update(dict(db.execute('SELECT source,label FROM archive_folders')))
     return result
 
 
@@ -43,19 +53,20 @@ def blocks(content):
             if isinstance(part, dict) and part.get("type") == "text" and part.get("text")]
 
 
-def ref(seq, block, value):
-    return f"{seq}.{block}.{hashlib.sha256(value.encode()).hexdigest()[:16]}"
-
-
 def read_session(path):
     meta, rows, operations = {}, [], []
     calls = {}
     with contextlib.ExitStack() as stack:
-        binary = stack.enter_context(path.open("rb"))
-        if path.suffix == ".zstd":
-            binary = stack.enter_context(zstandard.ZstdDecompressor().stream_reader(binary))
-        reader = stack.enter_context(io.TextIOWrapper(binary, encoding="utf-8"))
-        for line_no, line in enumerate(reader, 1):
+        if path.suffix in (".zstd", ".zst"):
+            from native_sources import lines as decoded_lines
+            lines = (line.decode("utf-8") for _, line in decoded_lines(path, {}))
+        else:
+            binary = stack.enter_context(path.open("rb"))
+            reader = stack.enter_context(io.TextIOWrapper(binary, encoding="utf-8"))
+            lines = iter(reader.readline, '')
+        line_no = 0
+        for line in lines:
+            line_no += 1
             if not line.strip():
                 continue
             # DSH runtime and reasoning events can be very large.
@@ -63,7 +74,12 @@ def read_session(path):
                        ("session", "session/title", "user/message", "assistant/message",
                         "tool/call", "tool/result")):
                 continue
-            event = json.loads(line)
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                if not line.endswith(('\n', '\r')):
+                    break
+                raise
             kind, data = event.get("type"), event.get("data") or {}
             seq, when = event.get("seq", line_no), event.get("time", 0)
             if kind == "session":
@@ -102,47 +118,6 @@ def read_session(path):
     return meta, rows, operations
 
 
-def store_operations(db,path,stamp,operations):
-    db.execute('DELETE FROM operations WHERE path=?',(path,))
-    db.executemany('INSERT INTO operations VALUES(?,?,?,?,?,?)',
-        [(path,i,op['tool'],op.get('target',''),op.get('time',0),op.get('reported_error'))
-         for i,op in enumerate(operations)])
-    db.execute('INSERT OR REPLACE INTO operation_sources VALUES(?,?)',(path,stamp))
-
-
-def connect(path):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    db = sqlite3.connect(path, timeout=120)
-    db.row_factory = sqlite3.Row
-    db.executescript("""
-    CREATE TABLE IF NOT EXISTS operations(path TEXT,seq INTEGER,tool TEXT,target TEXT,time INTEGER,reported_error INTEGER NULL,
-        PRIMARY KEY(path,seq));
-    CREATE INDEX IF NOT EXISTS ops_by_path ON operations(path);
-    CREATE TABLE IF NOT EXISTS operation_sources(path TEXT PRIMARY KEY,stamp TEXT);
-    """)
-    if db.execute("SELECT 1 FROM sqlite_master WHERE name='summary_snapshot'").fetchone():
-        return db
-    db.executescript("""
-    PRAGMA journal_mode=WAL;
-    CREATE TABLE IF NOT EXISTS sources(path TEXT PRIMARY KEY,stamp TEXT,sid TEXT,cwd TEXT,title TEXT,updated INTEGER);
-    CREATE INDEX IF NOT EXISTS src_id ON sources(sid);
-    CREATE TABLE IF NOT EXISTS messages(id INTEGER PRIMARY KEY,path TEXT,ref TEXT,role TEXT,body TEXT);
-    CREATE INDEX IF NOT EXISTS msg_path ON messages(path);
-    CREATE VIRTUAL TABLE IF NOT EXISTS idx USING fts5(words);
-    CREATE TABLE IF NOT EXISTS categories(framework TEXT, project_key TEXT,label TEXT,PRIMARY KEY(framework,project_key));
-    CREATE TABLE IF NOT EXISTS archive_folders(folder TEXT PRIMARY KEY COLLATE NOCASE,source TEXT,label TEXT);
-    CREATE VIEW IF NOT EXISTS catalog_v5 AS SELECT *,
-        CASE WHEN instr(path,'+md://')>0 THEN substr(path,1,instr(path,'+md://')-1) WHEN instr(path,'://')>0 THEN substr(path,1,instr(path,'://')-1) ELSE 'dsh' END AS framework,
-        CASE WHEN cwd IS NULL OR cwd='' THEN sid ELSE cwd END AS project_key
-        FROM sources WHERE sid IS NOT NULL AND EXISTS(SELECT 1 FROM messages WHERE path=sources.path AND role!='metadata');
-    CREATE TABLE IF NOT EXISTS latest_comparison(slot INTEGER PRIMARY KEY, a TEXT,b TEXT,query TEXT);
-    CREATE TABLE IF NOT EXISTS choices(chat TEXT PRIMARY KEY, ids TEXT, selected TEXT, query TEXT);
-    """)
-    ensure_schema(db)
-    db.execute("CREATE TABLE IF NOT EXISTS summary_snapshot(id INTEGER PRIMARY KEY,payload TEXT,night TEXT)")
-    return db
-
-
 def files(root):
     selected = {}
     for path in root.glob("*/*/session*.jsonl*"):
@@ -155,168 +130,6 @@ def files(root):
     return {str(path) for _, path in selected.values()}
 
 
-def clear_source(db, path):
-    db.execute("DELETE FROM idx WHERE rowid IN (SELECT id FROM messages WHERE path=?)", (path,))
-    db.execute("DELETE FROM operations WHERE path=?",(path,))
-    db.execute("DELETE FROM operation_sources WHERE path=?",(path,))
-    db.execute("DELETE FROM messages WHERE path=?", (path,))
-    db.execute("DELETE FROM sources WHERE path=?", (path,))
-
-
-def refresh(db, root):
-    known = dict(db.execute("SELECT path,stamp FROM sources WHERE instr(path,'://')=0"))
-    operation_stamps=dict(db.execute("SELECT path,stamp FROM operation_sources WHERE instr(path,'://')=0"))
-    paths = files(root)
-    failed = 0
-    with db:
-        for path in (known.keys() - paths if root.is_dir() else ()):
-            clear_source(db, path)
-    for name in sorted(paths):
-        path = Path(name)
-        try:
-            stat = path.stat()
-            stamp = f"{stat.st_mtime_ns}:{stat.st_size}"
-            changed=known.get(name)!=stamp
-            operations_changed=operation_stamps.get(name)!=stamp
-            if not changed and not operations_changed:
-                continue
-            meta, rows, operations = read_session(path)
-            if not meta.get("id") and rows:
-                raise ValueError("missing session header")
-            if changed:
-                title = meta.get("title") or next((r["text"][:100] for r in rows if r["role"] == "user"), "")
-                cwd = str(meta.get("cwd") or "")
-                with db:
-                    clear_source(db, name)
-                    db.execute("INSERT INTO sources VALUES(?,?,?,?,?,?)",
-                               (name, stamp, meta.get("id"), cwd, title, max((r["time"] or 0 for r in rows), default=0)))
-                    for r in rows:
-                        rowid = db.execute("INSERT INTO messages(path,ref,role,body,occurred) VALUES(?,?,?,?,?)",
-                                           (name,r["reference"],r["role"],r["text"],r["time"] or None)).lastrowid
-                        db.execute("INSERT INTO idx(rowid,words) VALUES(?,?)", (rowid," ".join(terms(r["text"]))))
-                    if rows:
-                        rowid = db.execute("INSERT INTO messages(path,ref,role,body) VALUES(?,?,?,?)",
-                                           (name,"","metadata",title+" "+cwd)).lastrowid
-                        db.execute("INSERT INTO idx(rowid,words) VALUES(?,?)",(rowid," ".join(terms(title+" "+cwd))))
-                    store_operations(db,name,stamp,operations)
-            else:
-                with db:
-                    store_operations(db,name,stamp,operations)
-        except (OSError, ValueError, UnicodeError, zstandard.ZstdError):
-            failed += 1
-    coverage={"files": len(paths), "unreadable_files": failed,
-            "dsh": "已连接" if root.is_dir() else "未发现本地目录",
-            "zcode": sync_zcode(db,store_external,clear_source),
-            **sync_native(db,store_external,clear_source)}
-    sync_folders(db,coverage,store_external)
-    return coverage
-
-
-def ranked_sessions(db, chat, q, limit=5, sort='relevance', offset=0):
-    return ranked(db,chat,q,limit,names(db),terms,sort,offset)
-
-
-def search(db, chat, q, limit=5, sort="relevance"):
-    result=ranked_sessions(db,chat,q,limit,sort)
-    ids=[c["session"] for c in result["candidates"]]
-    with db:
-        db.execute("INSERT OR REPLACE INTO choices VALUES(?,?,NULL,?)",(chat,json.dumps(ids),q))
-        if minilm.indexed(db):
-            hits={c['session']:c['semantic'] for c in result['candidates'] if c.get('semantic',{}).get('reference')}
-            db.execute('INSERT OR REPLACE INTO minilm_choices VALUES(?,?)',(chat,json.dumps(hits,ensure_ascii=False)))
-    return result
-
-
-def compare_choices(db,chat,first,second):
-    state=db.execute('SELECT ids,query FROM choices WHERE chat=?',(chat,)).fetchone()
-    if not state:raise ValueError('请先按关键词列出候选会话')
-    ids=json.loads(state['ids'])
-    if any(type(n) is not int or not 1<=n<=len(ids) for n in (first,second)) or first==second:
-        raise ValueError('请选择本次候选中的两个不同序号')
-    a,b=ids[first-1],ids[second-1]
-    result=compare(db,a,b,state['query'],terms,project_root_finder())
-    with db:
-        db.execute('INSERT OR REPLACE INTO latest_comparison VALUES(1,?,?,?)',(a,b,state['query']))
-    return result
-
-
-def selection(db, chat, args):
-    state = db.execute("SELECT * FROM choices WHERE chat=?", (chat,)).fetchone()
-    if not state:
-        raise ValueError("请先在本聊天中搜索，再按候选序号选择。")
-    ids = json.loads(state["ids"])
-    if args["op"] == "select":
-        n = args["number"]
-        if type(n) is not int or not 1 <= n <= len(ids):
-            raise ValueError("请选择本次结果中的序号。")
-        sid = ids[n-1]
-    else:
-        sid = state["selected"]
-        if not sid:
-            raise ValueError("请先选择一个会话。")
-    source = db.execute("SELECT * FROM catalog_v5 WHERE sid=?", (sid,)).fetchone()
-    if not source:
-        raise ValueError("选中会话已不可用，请重新搜索。")
-    if source["framework"] != "dsh":
-        rows=[dict(reference=r["ref"],role=r["role"],text=r["body"]) for r in db.execute(
-            "SELECT ref,role,body FROM messages WHERE path=? AND role!='metadata' ORDER BY id",(source["path"],))]
-        meta={"id":sid}
-    else:
-        meta, rows, operations = read_session(Path(source["path"]))
-    if meta.get("id") != sid:
-        raise ValueError("来源已经变化，请重新搜索。")
-    if args["op"] == "quote":
-        index = next((i for i,r in enumerate(rows) if r["reference"]==args["reference"]),None)
-        if index is None:
-            raise ValueError("未在选中会话找到一致的原话；原消息可能已变更。")
-        target = rows[index]
-        offset = args.get("offset",0)
-        if type(offset) is not int or not 0 <= offset <= len(target["text"]):
-            raise ValueError("原文偏移无效。")
-        return dict(session=sid,framework=names(db)[source["framework"]],project=source["cwd"],role=target["role"],reference=target["reference"],
-                    quote=target["text"][offset:offset+3000],offset=offset,total_chars=len(target["text"]),
-                    nearby=[dict(role=r["role"],reference=r["reference"],quote=r["text"][:350])
-                            for r in rows[max(0,index-1):index]+rows[index+1:index+2]])
-    operation_count=db.execute('SELECT count(*) FROM operations WHERE path=?',(source['path'],)).fetchone()[0]
-    recent_operations=[dict(tool=r['tool'],target=r['target'],time=r['time'],
-                            reported_error=None if r['reported_error'] is None else bool(r['reported_error']))
-                       for r in db.execute(
-        'SELECT tool,target,time,reported_error FROM operations WHERE path=? ORDER BY seq DESC LIMIT 8',(source['path'],))]
-    recent_operations.reverse()
-    with db:
-        db.execute("UPDATE choices SET selected=? WHERE chat=?", (sid,chat))
-    words = set(terms(state["query"]))
-    matched = sorted(range(len(rows)),key=lambda i:len(words.intersection(terms(rows[i]["text"]))),reverse=True)[:3]
-    keep = sorted(set(matched + list(range(max(0,len(rows)-5),len(rows))) + ([0] if rows else [])))
-    evidence = []
-    for i in keep:
-        row = rows[i]
-        pos = next((row["text"].casefold().find(w) for w in terms(state["query"]) if w in row["text"].casefold()),0)
-        evidence.append(dict(role=row["role"],reference=row["reference"],quote=short(row["text"],650,pos)))
-    if minilm.indexed(db):
-        saved=db.execute('SELECT hits FROM minilm_choices WHERE chat=?',(chat,)).fetchone()
-        hit=json.loads(saved[0]).get(sid) if saved else None
-        if hit and any(r['reference']==hit['reference'] and r['text'].startswith(hit['quote'],hit['offset']) for r in rows):
-            evidence.insert(0,dict(hit,kind='语义相关原段'))
-    return dict(session=sid,framework=names(db)[source["framework"]],project=source["cwd"],title=source["title"],evidence=evidence,
-                recent_operations=recent_operations,operation_count=operation_count,
-                guidance=("在选中项目下核对现有文件与未完成事项，然后按用户要求继续开发。" if source["cwd"] else "来源未提供工作目录。继续开发前请用户指定项目路径。"))
-
-
-def store_external(db,path,stamp,sid,cwd,title,updated,rows,operations=None,operation_stamp=None):
-    with db:
-        clear_source(db,path)
-        db.execute("INSERT INTO sources VALUES(?,?,?,?,?,?)",(path,stamp,sid,cwd,title,updated))
-        messages=[(ref(row[0],0,row[2]),row[1],row[2],(row[3] or None) if len(row)>3 else (updated if row[1]=='document' else None)) for row in rows]
-        if rows:
-            messages.append(('', 'metadata', title+' '+cwd,None))
-        for reference,role,body,occurred in messages:
-            mid=db.execute("INSERT INTO messages(path,ref,role,body,occurred) VALUES(?,?,?,?,?)",
-                           (path,reference,role,body,occurred)).lastrowid
-            db.execute("INSERT INTO idx(rowid,words) VALUES(?,?)",(mid,' '.join(terms(body))))
-        store_operations(db,path,operation_stamp or stamp,operations or [])
-
-
 def source_operations(db,sid,offset=0):
     if type(offset) is not int or offset<0:
         raise ValueError('无效的分页位置')
@@ -326,7 +139,7 @@ def source_operations(db,sid,offset=0):
     total=db.execute('SELECT count(*) FROM operations WHERE path=?',(source['path'],)).fetchone()[0]
     rows=db.execute('SELECT time,tool,target,reported_error FROM operations WHERE path=? ORDER BY seq DESC LIMIT 21 OFFSET ?',
                     (source['path'],offset)).fetchall()
-    return dict(operations=[dict(time=r['time'],tool=r['tool'],target=r['target'],
+    return dict(operations=[dict(time=r['time'] or None,tool=r['tool'],target=r['target'],
                                  reported_error=None if r['reported_error'] is None else bool(r['reported_error']))
                             for r in rows[:20]],total=total,more=len(rows)>20)
 
@@ -345,7 +158,9 @@ def project_root_finder():
 
 
 def overview(db, coverage, find_roots=True):
-    rows=db.execute("""SELECT framework, project_key, cwd, max(title) AS title, count(*) AS sessions,
+    from origins import FRAMEWORKS
+    from extra_sources import DETECTED
+    rows=db.execute("""SELECT framework, project_key, cwd, substr(max(title),1,200) AS title, count(*) AS sessions,
         max(updated) AS updated FROM catalog_v5 GROUP BY framework,project_key ORDER BY updated DESC,project_key""")
     projects=[]
     labels={(r[0],r[1]):r[2] for r in db.execute("SELECT framework,project_key,label FROM categories")}
@@ -358,8 +173,8 @@ def overview(db, coverage, find_roots=True):
         if label is None:
             repo=infer(row['cwd']) if find_roots else None
             label=repo.name if repo else ''
-            if not label and row['cwd'] and Path(row['cwd']).is_absolute():
-                label=Path(row['cwd']).name
+            if not label and row['cwd'] and index_store.is_absolute_path(row['cwd']):
+                label=index_store.path_name(row['cwd'])
                 project['method']='工作目录归类'
         project['category']=label
         if not label:
@@ -372,7 +187,7 @@ def overview(db, coverage, find_roots=True):
 def project_sessions(db, project, offset, framework='dsh'):
     if type(offset) is not int or offset<0:
         raise ValueError("无效的分页位置")
-    rows=db.execute("""SELECT sid,title,updated,
+    rows=db.execute("""SELECT sid,substr(title,1,200) AS title,updated,
         (SELECT substr(body,1,360) FROM messages WHERE path=s.path AND role='user' ORDER BY id DESC LIMIT 1) AS request,
         (SELECT substr(body,1,360) FROM messages WHERE path=s.path AND role='assistant' ORDER BY id DESC LIMIT 1) AS reply
         FROM catalog_v5 s WHERE project_key=? AND framework=?
@@ -400,118 +215,1055 @@ def set_category(db,args):
     return {'saved':True}
 
 
-def transcript(db,sid,offset):
-    from markdown_it import MarkdownIt
-    if type(offset) is not int or offset<0:
-        raise ValueError('无效页码')
-    source=db.execute("SELECT * FROM catalog_v5 WHERE sid=?",(sid,)).fetchone()
-    if not source:
-        raise ValueError('会话已移除，请返回列表刷新')
-    md=MarkdownIt('commonmark',{'html':False,'linkify':False}).enable('table').disable('image')
-    rows=db.execute("""SELECT role,body,ref FROM messages WHERE path=? AND role IN ('assistant','user','document')
-        ORDER BY id LIMIT 21 OFFSET ?""",(source['path'],offset)).fetchall()
-    return dict(title=source['title'],framework=source['framework'],cwd=source['cwd'],
-                more=len(rows)>20,turns=[dict(role=r['role'],markdown=r['body'],reference=r['ref'],
-                                        html=md.render(r['body'])) for r in rows[:20]])
-
-
-
 def cached_overview(db):
     row=db.execute('SELECT payload FROM summary_snapshot WHERE id=1').fetchone()
-    return json.loads(row[0]) if row else overview(db,{},False)
-
-
-def summarize(db,root,hour,manual=False):
-    started=datetime.now(BEIJING)
-    period=(started.date() if started.hour>=hour else started.date()-timedelta(days=1)).isoformat()
-    previous=db.execute('SELECT night FROM summary_snapshot WHERE id=1').fetchone()
-    if not manual and previous and previous[0]==period:
-        return dict(skipped=True)
-    coverage=refresh(db,root)
-    result=run_due(db,root,lambda *_:coverage,project_root_finder(),terms,started,hour=0 if manual else hour)
-    snapshot=overview(db,coverage)
-    snapshot['cutoff']=started.isoformat()
-    snapshot['partial']=result['partial']
-    snapshot['undated']=db.execute("SELECT count(*) FROM messages WHERE occurred IS NULL AND role!='metadata'").fetchone()[0]
-    night=period if not manual and not result['partial'] else previous[0] if previous else None
-    with db:
-        db.execute('INSERT OR REPLACE INTO summary_snapshot VALUES(1,?,?)',(json.dumps(snapshot,ensure_ascii=False),night))
+    index=index_store.index_state(db)
+    partial=bool(index['failed']) or bool(db.execute('SELECT 1 FROM daily_runs WHERE partial=1 LIMIT 1').fetchone())
+    if row:
+        snapshot=json.loads(row[0])
+        # A snapshot describes one revision. Authorization changes and new ingests must show the
+        # current catalog at once, not wait for the next manual or nightly summary.
+        if snapshot.get('revision') == index['revision']:
+            snapshot['partial']=partial
+            return snapshot
+    result=overview(db,{},False)
+    result['partial']=partial
     return result
 
 
-def dispatch(args, db, root):
-    if args['op']=='segments':
-        return minilm.segments(db,args['session'],args.get('offset',0),args.get('query',''))
-    if args['op']=='locations':
-        return locations(db,args['session'],args['query'],args.get('offset',0),terms)
-    if args["op"] == "pair_search":
-        query=args["query"].strip()
-        if not terms(query):raise ValueError("请输入可检索的关键词")
-        framework=args.get('framework')
-        if framework is not None and not isinstance(framework,str):
-            raise ValueError('来源框架无效')
-        return ranked(db,"",query,15,names(db),terms,args.get("sort","relevance"),
-                      args.get("offset",0),args.get("grouped") is True,framework)
-    if args["op"] == "pair_compare":
-        return compare(db,args["a"],args["b"],args.get("query",""),terms,project_root_finder())
-    if args["op"] == "latest_pair":
-        row=db.execute('SELECT a,b,query FROM latest_comparison WHERE slot=1').fetchone()
-        return dict(row) if row else {}
-    if args["op"] in ("nightly","manual_refresh"):
-        return summarize(db,root,args.get("hour",23),args["op"]=="manual_refresh")
-    if args["op"]=="minilm_index":
-        return minilm.optional(minilm.build,db)
-    if args["op"] == "reports":
-        return dict(list_reports(db),frameworks=names(db),minilm=minilm.coverage(db))
-    if args["op"] == "report":
-        return read_report(db,args["day"])
-    if args["op"] == "operations":
-        return source_operations(db,args["session"],args.get("offset",0))
-    if args["op"] == "vectors":
-        return vector_search(db,args["query"],terms,args.get("day"),concepts(db,args["query"],terms),args.get("sort","relevance"))
-    if args["op"] == "evidence":
-        return read_evidence(db,args["session"],args["reference"])
-    if args["op"] == "register_archive":
-        return register(db,args)
-    if args["op"] == "classify":
-        return set_category(db,args)
-    if args["op"] == "import_chatgpt":
-        return import_chatgpt(db,args["payload"],store_external)
-    if args["op"] == "transcript":
-        return transcript(db,args["session"],args.get("offset",0))
-    if args["op"] == "overview":
+_CALL_SIGNATURES = {}
+
+
+def _call_compatible(function, *args, **kwargs):
+    # merged with the sources branch
+    import inspect
+    key = id(function)
+    signature = _CALL_SIGNATURES.get(key)
+    if signature is None:
+        parameters = inspect.signature(function).parameters
+        signature = (set(parameters), any(p.kind == p.VAR_KEYWORD for p in parameters.values()))
+        _CALL_SIGNATURES[key] = signature
+    names, accepts_kwargs = signature
+    if not accepts_kwargs:
+        kwargs = {key: value for key, value in kwargs.items() if key in names}
+    return function(*args, **kwargs)
+
+
+def _scan_dsh(db, root, cancelled=None, progress=None, report=None):
+    root = Path(root)
+    import index_admin
+    since = index_admin.index_since(db)
+    older = 0
+    known = dict(db.execute("SELECT path,stamp FROM sources WHERE path NOT LIKE '%://%'"))
+    operation_stamps = dict(db.execute("SELECT path,stamp FROM operation_sources WHERE path NOT LIKE '%://%'"))
+    if not root.is_dir():
+        failed = bool(known)
+        note = '会话目录不可用，保留已索引内容' if failed else '未发现会话目录'
+        if report:report('dsh','failed' if failed else 'absent',note,len(known),int(failed))
+        else:index_store.record_source(db, 'dsh', 'failed' if failed else 'absent', note, len(known), int(failed))
+        return dict(files=0, unreadable_files=int(failed), dsh=note)
+    selected, errors = {}, []
+
+    def onerror(exc):
+        errors.append(exc)
+
+    for folder, dirs, filenames in os.walk(root, onerror=onerror):
+        if cancelled and cancelled():
+            raise RuntimeError('检索已取消')
+        dirs.sort()
+        for filename in filenames:
+            match = re.fullmatch(r"session(?:\.v(\d+))?\.jsonl(\.zstd)?", filename)
+            if not match:
+                continue
+            path = Path(folder) / filename
+            rank = (int(match[1] or 0), bool(match[2]), filename)
+            previous = selected.get(path.parent)
+            if not previous or rank > previous[0]:
+                selected[path.parent] = (rank, path)
+    paths = {str(path) for _, path in selected.values()}
+    failed = len(errors)
+    file_failures = 0
+    file_errors = []
+    ordered = sorted(paths, key=lambda value: (_mtime(value), value), reverse=True)
+    for number, name in enumerate(ordered, 1):
+        if cancelled and cancelled():
+            raise RuntimeError('检索已取消')
+        path = Path(name)
+        try:
+            before = path.stat()
+            if name not in known and since and before.st_mtime_ns // 1_000_000 < since:
+                older += 1
+                continue
+            stamp = f'{before.st_mtime_ns}:{before.st_size}'
+            if known.get(name) == stamp and operation_stamps.get(name) == stamp:
+                continue
+            meta, messages, operations = read_session(path)
+            after = path.stat()
+            if (before.st_mtime_ns, before.st_size) != (after.st_mtime_ns, after.st_size):
+                raise OSError('文件在读取时发生变化')
+            if not meta.get('id'):
+                if messages:
+                    raise ValueError('缺少会话标识')
+                continue
+            title = meta.get('title') or next((r['text'][:100] for r in messages if r['role'] == 'user'), '')
+            cwd = str(meta.get('cwd') or '')
+            updated = max((r['time'] for r in messages if r.get('time') is not None), default=None)
+            rows = [(('ref', r['reference']), r['role'], r['text'], r.get('time')) for r in messages]
+            store_external(db, name, stamp, meta['id'],
+                           cwd, title, updated, rows, operations, stamp)
+        except Exception as exc:
+            failed += 1
+            file_failures += 1
+            if 'zstandard' in str(exc).casefold() and not file_errors:
+                file_errors.append(str(exc))
+        if progress:
+            progress(dict(phase='scan', source='dsh', done=number, total=len(paths)))
+    if not errors:
+        for name in known.keys() - paths:
+            index_store.remove_source(db, name)
+    note = ('读取失败，保留未确认来源' + ('：' + file_errors[0] if file_errors else '')) if failed else '已完成'
+    if older:
+        note += f'；另有 {older} 个早于 {index_admin.index_days(db)} 天的会话未索引'
+    if report:
+        report('dsh','partial' if failed else 'ok',note,max(0,len(paths)-file_failures-older),failed,older)
+    else:
+        index_store.record_source(db, 'dsh', 'partial' if failed else 'ok', note,
+                                  max(0, len(paths) - file_failures - older), failed, older)
+    return dict(files=len(paths), unreadable_files=failed, dsh=note)
+
+
+def _mtime(path):
+    try:
+        return Path(path).stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
+def _refresh_project_roots(db):
+    infer = project_root_finder()
+    rows = [(cwd, str(root) if (root := infer(cwd)) else '')
+            for (cwd,) in db.execute("SELECT DISTINCT cwd FROM sources WHERE cwd IS NOT NULL AND cwd!=''")]
+    with db:
+        db.executemany('INSERT OR REPLACE INTO project_roots(cwd,root) VALUES(?,?)', rows)
+
+
+def refresh(db, root, folders=None, cancelled=None, progress=None, authority=None):
+    index_store.check_authority(db, authority)
+    import index_admin
+    if index_admin.paused(db):
+        return {'paused': True}
+    if folders is not None:
+        folders = [str(Path(folder).expanduser().resolve()) for folder in folders]
+    coverage = {}
+    reported_sources = set()
+    try:
+        older_by_source=json.loads(index_store._meta(db,'index_older','{}') or '{}')
+    except (TypeError,json.JSONDecodeError):
+        older_by_source={}
+    folder_counts={}
+    folder_sources={}
+    for folder,source in db.execute('SELECT folder,source FROM archive_folders'):
+        value=older_by_source.get('folder:'+folder,0)
+        folder_counts[folder]=value if type(value) is int and value>0 else 0
+        folder_sources[folder]=source
+    older_base={}
+    for source in set(folder_sources.values())|set(older_by_source):
+        if source.startswith('folder:'):continue
+        previous=older_by_source.get(source,0)
+        previous=previous if type(previous) is int and previous>0 else 0
+        older_base[source]=max(0,previous-sum(count for folder,count in folder_counts.items()
+                                              if folder_sources.get(folder)==source))
+    base_seen=set();folder_seen=set()
+    enabled = lambda source: index_store.source_enabled(db, source)
+
+    def folder_total(source):
+        return sum(count for folder,count in folder_counts.items() if folder_sources.get(folder)==source)
+
+    def report(source, state, note='', documents=0, failed=0, older=0):
+        reported_sources.add(source)
+        if source.startswith('folder:'):
+            row=db.execute('SELECT source FROM archive_folders WHERE folder=?',(source[7:],)).fetchone()
+            if row:
+                folder_counts[source[7:]]=older
+                folder_seen.add(row[0])
+        else:
+            if source not in base_seen and source not in folder_seen:
+                older_base[source]=older
+            base_seen.add(source)
+            older=older_base.get(source,0)+folder_total(source)
+        index_store.record_source(db, source, state, note, documents, failed, older)
+
+    with db:
+        index_store._set_meta(db, 'last_attempt', int(time.time() * 1000))
+    if folders is None:
+        if enabled('dsh'):
+            coverage.update(_scan_dsh(db, root, cancelled, progress, report))
+        else:
+            coverage['dsh'] = '未启用'
+            report('dsh', 'disabled', '未启用', 0, 0)
+        from origins import sync_zcode
+        from native_sources import sync_native
+
+        note = _call_compatible(sync_zcode, db, store_external, index_store.remove_source,
+                                enabled=enabled, report=report)
+        coverage['zcode'] = str(note or '')
+        if 'zcode' not in reported_sources:
+            state = 'absent' if '未发现' in str(note) else 'partial' if '失败' in str(note) else 'ok'
+            report('zcode', state, note)
+        native = _call_compatible(sync_native, db, store_external, index_store.remove_source,
+                                  enabled=enabled, report=report, progress=progress)
+        if isinstance(native, dict):
+            coverage.update(native)
+            for source, value in native.items():
+                if source in ('files', 'unreadable_files'):
+                    continue
+                if source not in reported_sources:
+                    text = str(value)
+                    state = 'absent' if '未发现' in text else 'partial' if '失败' in text else 'ok'
+                    report(source, state, text)
+    from archives import sync_folders
+    folder_result = _call_compatible(sync_folders, db, coverage, store_external,
+                                     remove=index_store.remove_source, enabled=enabled,
+                                     report=report, folders=folders)
+    if isinstance(folder_result, dict):
+        coverage.update(folder_result)
+    for folder, source, label in db.execute('SELECT folder,source,label FROM archive_folders').fetchall():
+        key = 'folder:' + folder
+        if key in reported_sources or folders is not None and folder not in folders:
+            continue
+        note = str(coverage.get(source, ''))
+        failed = int('失败' in note)
+        documents = db.execute('SELECT count(*) FROM catalog_v5 WHERE framework=?', (source,)).fetchone()[0]
+        report(key, 'partial' if failed else 'ok', note, documents, failed)
+    # Host-managed Bohrium is ingested before the shared scan, so its partial state is not in the
+    # native coverage dictionary. Carry every enabled failed source through to the summary/nightly.
+    partial_sources = sorted(row['source'] for row in db.execute('SELECT source,state FROM source_state')
+                             if row['state'] in ('partial', 'failed')
+                             and index_store.source_enabled(db, row['source']))
+    if partial_sources:
+        coverage['partial_sources'] = partial_sources
+    _refresh_project_roots(db)
+    if folders is None:
+        if not index_store.index_state(db)['failed']:
+            index_store.mark_full_success(db)
+    index_store.finish_sync(db, index_store._meta(db, 'revision_pending', '0') == '1')
+    try:
+        personal_vocab.sync(db)
+    except Exception as exc:  # vocabulary failure never breaks scanning or search
+        personal_vocab._record_error(db, exc)
+    index_store.check_authority(db, authority)
+    return coverage
+
+
+def summarize(db, root, hour, manual=False, cancelled=None, progress=None, authority=None):
+    from nightly import BEIJING, run_due
+    index_store.check_authority(db, authority)
+    import index_admin
+    if index_admin.paused(db):
+        return {'paused': True, 'days': 0, 'partial': False, 'failed': []}
+    started = datetime.now(BEIJING)
+    period = (started.date() if started.hour >= hour else started.date() - timedelta(days=1)).isoformat()
+    previous = db.execute('SELECT night FROM summary_snapshot WHERE id=1').fetchone()
+    if not manual and previous and previous[0] == period:
+        return dict(skipped=True)
+    coverage = refresh(db, root, cancelled=cancelled, progress=progress, authority=authority)
+    result = run_due(db, root, lambda *_: coverage, project_root_finder(), terms, started,
+                     hour=0 if manual else hour, authority=authority)
+    snapshot = overview(db, coverage)
+    snapshot['cutoff'] = started.isoformat()
+    snapshot['partial'] = result['partial']
+    snapshot['revision'] = index_store.index_state(db)['revision']
+    snapshot['undated'] = db.execute(
+        "SELECT count(*) FROM messages WHERE occurred IS NULL AND role!='metadata'").fetchone()[0]
+    night = period if not manual and not result['partial'] else previous[0] if previous else None
+    with db:
+        db.execute('INSERT OR REPLACE INTO summary_snapshot VALUES(1,?,?)',
+                   (json.dumps(snapshot, ensure_ascii=False), night))
+    return result
+
+
+def transcript(db, sid, offset=0, reference=None):
+    if type(offset) is not int or offset < 0:
+        raise ValueError('无效页码')
+    source = db.execute('SELECT * FROM catalog_v5 WHERE sid=? ORDER BY path LIMIT 1', (sid,)).fetchone()
+    if not source:
+        raise ValueError('会话已移除，请返回列表刷新')
+    focus_position = None
+    if reference:
+        hit = db.execute("""SELECT count(*) FROM messages WHERE path=? AND ref=? AND role!='metadata'""",
+                         (source['path'], reference)).fetchone()[0]
+        if hit:
+            position = db.execute("""SELECT count(*) FROM messages WHERE path=? AND role IN ('assistant','user','document')
+                AND id < (SELECT id FROM messages WHERE path=? AND ref=? AND role!='metadata' ORDER BY id LIMIT 1)""",
+                                  (source['path'], source['path'], reference)).fetchone()[0]
+            offset = (position // 20) * 20
+            focus_position = position
+    rows = db.execute("""SELECT role,body,ref,occurred FROM messages WHERE path=?
+        AND role IN ('assistant','user','document') ORDER BY id LIMIT 21 OFFSET ?""",
+                      (source['path'], offset)).fetchall()
+    try:
+        from markdown_it import MarkdownIt
+        renderer = MarkdownIt('commonmark', {'html': False, 'linkify': False}).enable('table').disable('image')
+        render = renderer.render
+    except ImportError:
+        import html
+        render = lambda text: '<pre>' + html.escape(text) + '</pre>'
+    turns = [dict(role=row['role'], markdown=row['body'], reference=row['ref'],
+                  time=row['occurred'], html=render(row['body'])) for row in rows[:20]]
+    result = dict(title=source['title'], framework=source['framework'], cwd=source['cwd'],
+                  offset=offset, more=len(rows) > 20, turns=turns)
+    if focus_position is not None:
+        result['focus'] = dict(reference=reference, offset=focus_position)
+    return result
+
+
+def _search(db, query, chat='', host='dsh', scope=None, limit=15, sort='relevance', offset=0,
+            grouped=False, framework=None, cancelled=None, semantic=True, personal=None):
+    from session_search import ranked
+    if semantic is None:
+        semantic = True
+    import index_admin
+    if index_admin.model_mode(db) == 'keyword':
+        semantic = False
+    if not isinstance(query, str):
+        raise ValueError('检索词无效')
+    allowed_scope = {'exclude', 'frameworks', 'groups', 'cwd', 'sessions', 'since', 'until'}
+    if scope is not None and (not isinstance(scope, dict) or set(scope) - allowed_scope):
+        raise ValueError('检索范围无效')
+    if cancelled and cancelled():
+        raise RuntimeError('检索已取消')
+    query = query.strip()
+    if query and not terms(query):
+        raise ValueError('请输入可检索的关键词')
+    labels = names(db)
+    options = dict(scope=scope, cancelled=cancelled, semantic=semantic, personal=personal)
+    result = _call_compatible(
+        ranked, db, index_store.own_session(host, chat) if chat else '', query, limit, labels, terms,
+        sort, offset, grouped, framework, **options)
+    if cancelled and cancelled():
+        raise RuntimeError('检索已取消')
+    index = index_store.index_state(db, framework or (scope or {}).get('frameworks'))
+    result['index'] = index
+    result['scope'] = scope or {}
+    result['status'] = 'choose' if result.get('candidates') else (
+        'updating' if index['state'] == 'updating' else
+        'not_built' if index['state'] == 'not_built' else
+        'partial' if index['state'] == 'partial' else 'no_matches')
+    for candidate in result.get('candidates', []):
+        _decorate_candidate(db, candidate, query)
+        for other in candidate.get('others', []):
+            _decorate_candidate(db, other, query)
+    return result
+
+
+def recent(db, limit=20, scope=None, preview=False):
+    if type(limit) is not int or not 1 <= limit <= 1000:
+        raise ValueError('会话数量须为 1 到 1000')
+    from session_search import scope_rows
+    rows=scope_rows(db,scope)
+    index=index_store.index_state(db,(scope or {}).get('frameworks'))
+    if index['state']=='not_built':
+        return dict(status='not_built',sessions=[],total=0,index=index)
+    latest={}
+    for row in rows.values():
+        current=latest.get(row['sid'])
+        if current is None or (row['updated'] or 0)>(current['updated'] or 0):
+            latest[row['sid']]=row
+    labels=names(db)
+    sessions=[]
+    for row in sorted(latest.values(),key=lambda item:(-(item['updated'] or 0),item['sid']))[:limit]:
+        session=dict(session=row['sid'],source=row['framework'],framework=labels.get(row['framework'],row['framework']),
+                     title=(row['title'] or '')[:200],project=row['cwd'],updated=row['updated'] or None)
+        if preview is True:
+            request=db.execute("""SELECT (SELECT substr(body,1,200) FROM messages
+                WHERE path=s.path AND role='user' ORDER BY id DESC LIMIT 1)
+                FROM catalog_v5 s WHERE s.path=?""",(row['path'],)).fetchone()
+            session['request']=request[0] if request else None
+        sessions.append(session)
+    status='choose' if sessions else (
+        'updating' if index['state']=='updating' else 'partial' if index['state']=='partial' else 'no_matches')
+    return dict(status=status,sessions=sessions,total=len(latest),index=index)
+
+
+def _decorate_candidate(db, candidate, query):
+    source = db.execute("""SELECT s.path,s.sid,s.cwd,s.title,s.updated,s.framework,c.label,p.root
+        FROM catalog_v5 s LEFT JOIN categories c ON c.framework=s.framework AND c.project_key=s.project_key
+        LEFT JOIN project_roots p ON p.cwd=s.cwd WHERE s.sid=? ORDER BY s.path LIMIT 1""",
+                        (candidate['session'],)).fetchone()
+    if not source:
+        return
+    candidate['source'] = source['framework']
+    candidate['group'] = index_store.group_id(source['label'], source['cwd'], source['sid'],
+                                               source['root'] or source['cwd'])
+    hit = candidate.get('hit')
+    if hit and hit.get('reference'):
+        message = db.execute("""SELECT occurred FROM messages WHERE path=? AND ref=? AND role!='metadata'
+            ORDER BY id LIMIT 1""", (source['path'], hit['reference'])).fetchone()
+        hit['field'] = 'message'
+        hit['time'] = message['occurred'] if message else None
+    elif query:
+        for field, value in (('title', source['title'] or ''), ('cwd', source['cwd'] or '')):
+            match = re.search(re.escape(query), value, re.I)
+            if not match:
+                match = next((m for word in terms(query)
+                              if (m := re.search(re.escape(word), value, re.I))), None)
+            if match:
+                candidate['hit'] = dict(field=field, quote=value[match.start():match.start() + 170],
+                                        offset=match.start(), reference='', time=None)
+                break
+
+
+def ranked_sessions(db, chat, q, limit=5, sort='relevance', offset=0, host='dsh', scope=None, semantic=True,
+                    personal=None):
+    return _search(db, q, chat, host, scope, limit, sort, offset, semantic=semantic, personal=personal)
+
+
+def search(db, chat, q, limit=5, sort='relevance', host='dsh', seq=None, scope=None, framework=None,
+           cancelled=None, semantic=True, authority=None, personal=None):
+    result = _search(db, q, chat, host, scope, limit, sort, 0, False, framework, cancelled, semantic, personal)
+    ids = [candidate['session'] for candidate in result['candidates']]
+    hits = {candidate['session']: candidate['semantic'] for candidate in result['candidates']
+            if candidate.get('semantic')}
+    index_store.save_receiver(db, index_store.receiver_id(host, chat), seq, q, ids, hits, authority)
+    return result
+
+
+def _receiver_state(db, chat, host='dsh'):
+    receiver = index_store.receiver_id(host, chat)
+    state = index_store.load_receiver(db, receiver)
+    if state or host != 'dsh':
+        return state
+    legacy = db.execute('SELECT ids,selected,query FROM choices WHERE chat=?', (chat,)).fetchone()
+    if not legacy:
+        return None
+    saved = db.execute('SELECT hits FROM minilm_choices WHERE chat=?', (chat,)).fetchone()
+    ids = json.loads(legacy['ids'] or '[]')
+    hits = json.loads(saved[0] or '{}') if saved else {}
+    index_store.save_receiver(db, receiver, None, legacy['query'] or '', ids, hits)
+    with db:
+        db.execute('UPDATE receiver_state SET selected=? WHERE receiver=?', (legacy['selected'], receiver))
+    return index_store.load_receiver(db, receiver)
+
+
+def _save_selected(db, state, sid, args):
+    seq = args.get('seq')
+    if type(seq) is not int:
+        seq = state['seq'] + 1
+    if seq < state['seq']:
+        return
+    with db:
+        db.execute('UPDATE receiver_state SET selected=?,seq=?,updated=? WHERE receiver=? AND seq<=?',
+                   (sid, seq, int(time.time() * 1000), state['receiver'], seq))
+
+
+def selection(db, chat, args, host='dsh'):
+    state = _receiver_state(db, chat, host)
+    if not state:
+        raise ValueError('请先搜索并从候选中选择会话')
+    if args['op'] == 'select':
+        number = args.get('number')
+        if type(number) is not int or not 1 <= number <= len(state['ids']):
+            raise ValueError('请选择本次结果中的有效序号')
+        sid = state['ids'][number - 1]
+        _save_selected(db, state, sid, args)
+    else:
+        sid = state['selected']
+        if not sid:
+            raise ValueError('请先选择一个会话')
+    source = db.execute('SELECT * FROM catalog_v5 WHERE sid=? ORDER BY path LIMIT 1', (sid,)).fetchone()
+    if not source:
+        raise ValueError('选择的会话已不可用，请重新搜索')
+    rows = [dict(reference=row['ref'], role=row['role'], text=row['body'], time=row['occurred'])
+            for row in db.execute("SELECT ref,role,body,occurred FROM messages WHERE path=? AND role!='metadata' ORDER BY id",
+                                  (source['path'],))]
+    if args['op'] == 'quote':
+        target = next((row for row in rows if row['reference'] == args.get('reference')), None)
+        if not target:
+            raise ValueError('未在选中会话找到一致的原话；原消息可能已变更。')
+        offset = args.get('offset', 0)
+        if type(offset) is not int or not 0 <= offset <= len(target['text']):
+            raise ValueError('原文偏移无效。')
+        index = rows.index(target)
+        snippet = _quote_window(target['text'], offset, 3000, args)
+        return dict(session=sid, framework=names(db).get(source['framework'], source['framework']),
+                    project=source['cwd'], role=target['role'], reference=target['reference'],
+                    quote=snippet, offset=offset, total_chars=len(target['text']), end_offset=min(offset+3000, len(target['text'])),
+                    nearby=[dict(role=row['role'], reference=row['reference'], quote=_quote_window(row['text'], 0, 350, args))
+                            for row in rows[max(0, index - 1):index] + rows[index + 1:index + 2]])
+    operation_count = db.execute('SELECT count(*) FROM operations WHERE path=?', (source['path'],)).fetchone()[0]
+    operations = [dict(tool=row['tool'], target=row['target'], time=row['time'] or None,
+                       reported_error=None if row['reported_error'] is None else bool(row['reported_error']))
+                  for row in db.execute("""SELECT tool,target,time,reported_error FROM operations
+                      WHERE path=? ORDER BY seq DESC LIMIT 8""", (source['path'],))]
+    operations.reverse()
+    ordered = list(dict.fromkeys(terms(state['query'])))
+    words = set(ordered)
+    matched = sorted(range(len(rows)), key=lambda i: len(words.intersection(terms(rows[i]['text']))),
+                     reverse=True)[:3]
+    keep = sorted(set(matched + list(range(max(0, len(rows) - 5), len(rows))) + ([0] if rows else [])))
+    evidence_rows = []
+    for i in keep:
+        row = rows[i]
+        pos = min((at for word in ordered if (at := row['text'].casefold().find(word)) >= 0), default=0)
+        start = max(0, min(pos - 650 // 4, len(row['text']) - 650))
+        evidence_rows.append(dict(role=row['role'], reference=row['reference'],
+                                  quote=_quote_window(row['text'], start, 650, args), time=row['time']))
+    semantic = state['hits'].get(sid)
+    if semantic and any(row['reference'] == semantic.get('reference') and
+                        row['text'].startswith(semantic.get('quote', ''), semantic.get('offset', 0))
+                        for row in rows):
+        evidence_rows.insert(0, dict(semantic, kind='语义相关原段'))
+    return dict(session=sid, framework=names(db).get(source['framework'], source['framework']),
+                project=source['cwd'], title=source['title'], evidence=evidence_rows,
+                recent_operations=operations, operation_count=operation_count,
+                guidance=('在选中项目下核对现有文件与未完成事项，然后按用户要求继续开发。'
+                          if source['cwd'] else '来源未提供工作目录。继续开发前请用户指定项目路径。'))
+
+
+def compare_choices(db, chat, first, second, host='dsh', seq=None, authority=None):
+    state = _receiver_state(db, chat, host)
+    if not state:
+        raise ValueError('请先搜索并选择会话')
+    ids = state['ids']
+    if any(type(number) is not int or not 1 <= number <= len(ids) for number in (first, second)) or first == second:
+        raise ValueError('请选择本次候选中的两个不同序号')
+    a, b = ids[first - 1], ids[second - 1]
+    from comparison import compare
+    result = compare(db, a, b, state['query'], terms, project_root_finder())
+    receiver = index_store.receiver_id(host, chat)
+    _store_comparison(db, receiver, seq, a, b, state['query'], authority)
+    return result
+
+
+def _next_comparison_time(db):
+    latest = db.execute('SELECT max(created) FROM comparisons').fetchone()[0] or 0
+    return max(int(time.time() * 1000), latest + 1)
+
+
+def _store_comparison(db, receiver, seq, a, b, query, authority=None):
+    if type(seq) is not int:
+        seq = None
+    with db:
+        if not db.in_transaction:
+            db.execute('BEGIN IMMEDIATE')
+        index_store.check_authority(db, authority)
+        current = db.execute('SELECT seq FROM comparisons WHERE receiver=?', (receiver,)).fetchone()
+        if seq is None:
+            seq = current[0] + 1 if current else 1
+        if current and seq < current[0]:
+            return False
+        db.execute('INSERT OR REPLACE INTO comparisons VALUES(?,?,?,?,?,?)',
+                   (receiver, seq, a, b, query, _next_comparison_time(db)))
+    return True
+
+
+def _latest_pair(db, host, chat=None):
+    rows = db.execute('SELECT * FROM comparisons WHERE receiver LIKE ? ORDER BY created DESC,receiver',
+                      (host + ':%',)).fetchall()
+    def present(item):
+        return all(db.execute('SELECT 1 FROM catalog_v5 WHERE sid=? LIMIT 1', (item[side],)).fetchone()
+                   for side in ('a', 'b'))
+    # Defense in depth: a comparison whose sessions left the catalog (another identity, revoked
+    # scope, disabled source, removed file) must not be shown or linked from "recent".
+    rows = [item for item in rows if present(item)]
+    if chat:
+        receiver = index_store.receiver_id(host, chat)
+        row = next((item for item in rows if item['receiver'] == receiver), None)
+        if not row:
+            return {}
+        chat_id = chat
+    else:
+        if not rows:
+            return {}
+        row = rows[0]
+        chat_id = row['receiver'].split(':', 1)[1]
+    recent = []
+    for item in rows[:5]:
+        titles = {}
+        for side, sid in (('a', item['a']), ('b', item['b'])):
+            title = db.execute('SELECT title FROM catalog_v5 WHERE sid=? ORDER BY path LIMIT 1', (sid,)).fetchone()
+            titles[side] = title[0] if title else ''
+        recent.append(dict(a=item['a'], b=item['b'], query=item['query'],
+                           chat=item['receiver'].split(':', 1)[1], created=item['created'], titles=titles))
+    available = {'a': True, 'b': True}
+    return dict(a=row['a'], b=row['b'], query=row['query'], chat=chat_id, created=row['created'],
+                available=available, recent=recent)
+
+
+def _run_locked(db, kind, operation, cancelled=None, progress=None, authority=None):
+    index_store.check_authority(db, authority)
+    with index_store.sync_lock(db) as acquired:
+        if not acquired:
+            return dict(busy=True, index=index_store.index_state(db))
+        started = int(time.time() * 1000)
+        index_store.set_run(db, dict(kind=kind, phase='scan', source='', done=0, total=0, started=started))
+        with db:
+            index_store._set_meta(db, 'last_attempt', started)
+        try:
+            if cancelled and cancelled():
+                raise RuntimeError('检索已取消')
+
+            def report(event):
+                index_store.check_authority(db, authority)
+                if cancelled and cancelled():
+                    raise RuntimeError('检索已取消')
+                if progress:
+                    index_store.set_run(db, dict(kind=kind, phase=event.get('phase', 'scan'),
+                                                 source=event.get('source', ''), done=event.get('done', 0),
+                                                 total=event.get('total', 0), unit=event.get('unit', ''), started=started))
+                    progress(event)
+
+            result = operation(report)
+            index_store.check_authority(db, authority)
+            if cancelled and cancelled():
+                raise RuntimeError('检索已取消')
+            return result
+        finally:
+            index_store.finish_sync(db)
+            index_store.set_run(db, None)
+
+
+def clear_source(db, path):
+    result = index_store.clear_source(db, path)
+    try:
+        personal_vocab.forget_path(db, path)
+    except Exception as exc:
+        personal_vocab._record_error(db, exc)
+    return result
+
+
+def store_external(db, path, stamp, sid, cwd, title, updated, rows, operations=None, operation_stamp=None,
+                   authority=None):
+    changed = index_store.store_external(db, path, stamp, sid, cwd, title, updated, rows,
+                                         operations, operation_stamp, authority)
+    try:
+        personal_vocab.update_path(db, path, changed)
+    except Exception as exc:  # a vocabulary failure must never lose the stored session
+        personal_vocab._record_error(db, exc)
+    return changed
+
+
+def _quote_window(text, start, size, args):
+    # A page can start in the middle of a password or end just after its first characters.
+    if (start or len(text) > size) and (args.get('outbound') or os.getenv('AGENT_MEMORY_CLI')):
+        from handoff import Mask
+        return Mask().part(text, start, start + size)
+    return text[start:start + size]
+
+
+def dispatch(args, db, root, cancelled=None, progress=None):
+    """Every host request passes one authorization fence before and after doing its work."""
+    if not isinstance(args, dict):
+        raise ValueError('请求格式无效')
+    if args.get('op') == 'authorize':
+        result = index_store.apply_scope(db, args.get('authority'), args.get('allowed'), args.get('identity'))
+        # A verified account/scope switch immediately drops vocabulary learned from purged sessions.
+        try:
+            personal_vocab.sync(db)
+        except Exception as exc:
+            personal_vocab._record_error(db, exc)
+        return result
+    authority = args.get('authority')
+    index_store.check_authority(db, authority)
+    result = _dispatch(args, db, root, cancelled, progress)
+    index_store.check_authority(db, authority)
+    if args.get('outbound') or os.getenv('AGENT_MEMORY_CLI'):
+        from redact import outbound
+        if args.get('op') == 'pair_search' and args.get('echo_query') and os.getenv('AGENT_MEMORY_CLI'):
+            result = dict(result, query=args['query'])
+        return outbound(result)
+    return result
+
+
+def _dispatch(args, db, root, cancelled=None, progress=None):
+    op = args.get('op')
+    host = args.get('host') or os.getenv('AGENT_MEMORY_HOST', 'dsh')
+    chat = args.get('chat')
+    scope = args.get('scope')
+    authority = args.get('authority')
+    if op == 'redact':
+        from redact import mask
+        return dict(text=mask(args['text'])[0])
+    if op == 'index_manage':
+        import index_admin
+        action = args.get('action') or 'status'
+        if action == 'status':
+            return index_admin.status(db)
+        if action == 'pause':
+            return index_admin.set_paused(db, True)
+        if action == 'resume':
+            return index_admin.set_paused(db, False)
+        if action == 'set_model_mode':
+            return index_admin.set_model_mode(db, args.get('mode'))
+        if action == 'set_index_days':
+            return index_admin.set_index_days(db, args.get('days'))
+        if action == 'rebuild':
+            if args.get('confirm') is not True:
+                raise ValueError('重建个人索引需要确认')
+            return index_admin.rebuild(db, args.get('mode') or 'vectors')
+        if action == 'clear':
+            if args.get('confirm') is not True:
+                raise ValueError('清除个人索引需要确认')
+            return index_admin.clear(db)
+        raise ValueError('未知的索引管理操作。')
+    if op == 'status':
+        return dict(index=index_store.index_state(db, args.get('frameworks')))
+    if op == 'ingest_state':
+        import index_admin
+        since = index_admin.index_since(db)
+        stamps = {}
+        for row in db.execute("""SELECT s.sid,s.stamp,o.stamp FROM sources s
+                LEFT JOIN operation_sources o ON o.path=s.path WHERE s.path LIKE 'bohrium://%'"""):
+            ident = row['sid'].split(':', 1)[-1]
+            stamps[ident] = row['stamp'] if row['stamp'] == row[2] else ''
+        return dict(since=since, stamps=stamps)
+    if op == 'sources':
+        state = {row['source']: dict(row) for row in db.execute('SELECT * FROM source_state')}
+        sources = []
+        for source in sorted((set(state) | set(names(db))) - {key for key in state if key.startswith('folder:')}):
+            row = state.get(source, {})
+            if row.get('state') == 'disabled':
+                enabled = False
+            else:
+                enabled = index_store.source_enabled(db, source)
+            count = db.execute('SELECT count(*) FROM catalog_v5 WHERE framework=?', (source,)).fetchone()[0]
+            sources.append(dict(source=source, label=names(db).get(source, source), enabled=enabled,
+                                state=row.get('state', 'never'), note=row.get('note', ''), documents=count,
+                                last_success=row.get('succeeded'), kind='framework'))
+        folders = []
+        for folder, source, label in db.execute('SELECT folder,source,label FROM archive_folders ORDER BY folder'):
+            row = state.get('folder:' + folder, state.get(source, {}))
+            count = db.execute('SELECT count(*) FROM archive_files WHERE folder=?', (folder,)).fetchone()[0]
+            folders.append(dict(folder=folder, source=source, label=label,
+                                state=row.get('state', 'never'), note=row.get('note', ''),
+                                documents=count, last_success=row.get('succeeded')))
+        return dict(sources=sources, folders=folders)
+    if op == 'set_source':
+        index_store.set_source(db, args.get('source'), args.get('enabled'))
+        try:
+            personal_vocab.sync(db)
+        except Exception as exc:
+            personal_vocab._record_error(db, exc)
+        return dict(saved=True)
+    if op == 'pair_search':
+        query = args.get('query', '')
+        if not isinstance(query, str) or not terms(query.strip()):
+            raise ValueError('请输入可检索的关键词')
+        # Explicit panel searches may include the active chat. Tools still exclude it.
+        include_current = host == 'bohrium' and args.get('include_current') is True
+        return _search(db, query, chat='' if include_current else chat or '', host=host or 'dsh', scope=scope, limit=15,
+                       sort=args.get('sort', 'relevance'), offset=args.get('offset', 0),
+                       grouped=args.get('grouped') is True, framework=args.get('framework'),
+                       cancelled=cancelled, semantic=args.get('semantic') is not False,
+                       personal=args.get('enhance'))
+    if op == 'recent':
+        return recent(db,args.get('limit',20),scope,args.get('preview') is True)
+    if op == 'search':
+        if not chat:
+            raise ValueError('当前宿主未传入会话标识。')
+        return search(db, chat, args.get('query', '').strip(), sort=args.get('sort', 'relevance'),
+                      host=host, seq=args.get('seq'), scope=scope, framework=args.get('framework'),
+                      cancelled=cancelled, semantic=args.get('semantic') is not False,
+                      authority=authority, personal=args.get('enhance'))
+    if op in ('select', 'quote'):
+        if not chat:
+            raise ValueError('当前宿主未传入会话标识。')
+        return selection(db, chat, args, host)
+    if op == 'compare_choices':
+        if not chat:
+            raise ValueError('当前宿主未传入会话标识。')
+        return compare_choices(db, chat, args.get('first'), args.get('second'), host, args.get('seq'),
+                               authority=authority)
+    if op == 'latest_pair':
+        return _latest_pair(db, host, chat)
+    if op == 'evidence':
+        item = read_evidence(db, args['session'], args['reference'], args.get('offset'), args.get('quote'))
+        if args.get('outbound') and not item.get('missing'):
+            # Tool offsets are code points in the unmasked source, never in the shortened result.
+            body = item['text']
+            offset = min(len(body), args.get('offset', 0))
+            item.update(text=_quote_window(body, offset, 3000, args), offset=offset, total_chars=len(body), end_offset=min(offset+3000, len(body)))
+        return item
+    if op == 'handoff':
+        from handoff import build
+        return build(db, args, terms, project_root_finder())
+    if op == 'register_archive':
+        from archives import register
+        result = register(db, args)
+        result.setdefault('folder', args.get('folder'))
+        return result
+    if op == 'unregister_archive':
+        from archives import unregister
+        removed = []
+
+        def remove(db, path):
+            changed = index_store.remove_source(db, path)
+            removed.append(changed)
+            return changed
+
+        result = _call_compatible(unregister, db, args, remove)
+        if any(removed):
+            index_store.finish_sync(db, True)
+        try:
+            personal_vocab.sync(db)
+        except Exception as exc:
+            personal_vocab._record_error(db, exc)
+        return result
+    if op == 'sync':
+        kind = args.get('kind', 'manual')
+        def sync(report):
+            before = index_store.index_state(db)['revision']
+            coverage = refresh(db, root, args.get('folders'), cancelled, report, authority)
+            index = index_store.index_state(db)
+            return dict(changed=index['revision'] > before, coverage=coverage,
+                        partial=bool(index['pending'] or index['failed']), revision=index['revision'])
+        return _run_locked(db, kind, sync, cancelled, progress, authority)
+    if op in ('manual_refresh', 'nightly'):
+        return _run_locked(db, 'manual' if op == 'manual_refresh' else 'nightly',
+                           lambda report: summarize(db, root, args.get('hour', 23),
+                                                    op == 'manual_refresh', cancelled, report, authority),
+                           cancelled, progress, authority)
+    if op == 'index':
+        return _run_locked(db, 'startup',
+                           lambda report: refresh(db, root, args.get('folders'), cancelled, report, authority),
+                           cancelled, progress, authority)
+    if op == 'minilm_index':
+        import minilm
+        import index_admin
+        if index_admin.paused(db):
+            return dict(skipped=True, paused=True, reason='索引任务已暂停')
+        if index_admin.model_mode(db) == 'keyword':
+            return dict(skipped=True, reason='仅关键词模式')
+        if not db.execute('SELECT count(*) FROM catalog_v5').fetchone()[0]:
+            return dict(skipped=True, reason='没有会话', indexed=0, segments=0, total=0)
+        def build(report):
+            def tick(done, total):
+                report(dict(phase='vectors', source='minilm', done=done, total=total))
+            before = db.execute('SELECT count(*) FROM full_vectors').fetchone()[0] if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='full_vectors'").fetchone() else 0
+            result = _call_compatible(minilm.build, db, progress=tick, cancelled=cancelled)
+            after = db.execute('SELECT count(*) FROM full_vectors').fetchone()[0] if db.execute(
+                "SELECT 1 FROM sqlite_master WHERE name='full_vectors'").fetchone() else before
+            if after > before:
+                with db:
+                    index_store.bump_revision(db, True)
+            return result
+        return _run_locked(db, 'manual', build, cancelled, progress, authority)
+    if op == 'pair_compare':
+        from comparison import compare
+        result = compare(db, args['a'], args['b'], args.get('query', ''), terms, project_root_finder())
+        if chat:
+            receiver = index_store.receiver_id(host, chat)
+            _store_comparison(db, receiver, args.get('seq'), args['a'], args['b'], args.get('query', ''),
+                              authority)
+        return result
+    if op == 'segments':
+        import minilm
+        return minilm.segments(db, args['session'], args.get('offset', 0), args.get('query', ''),
+                               semantic=args.get('semantic') is not False)
+    if op == 'locations':
+        from session_search import locations
+        return locations(db, args['session'], args['query'], args.get('offset', 0), terms)
+    if op == 'operations':
+        return source_operations(db, args['session'], args.get('offset', 0))
+    if op == 'transcript':
+        return transcript(db, args['session'], args.get('offset', 0), args.get('reference'))
+    if op == 'classify':
+        return set_category(db, args)
+    if op == 'overview':
         return cached_overview(db)
-    if args["op"] == "project":
-        return project_sessions(db,args["project"],args.get("offset",0),args.get("framework","dsh"))
-    chat = args.get("chat")
-    if args["op"] == "index":
-        return refresh(db,root)
-    if not chat:
-        raise ValueError("当前宿主未传入会话标识。")
-    if args["op"] == "compare_choices":
-        return compare_choices(db,chat,args.get("first"),args.get("second"))
-    if args["op"] == "search":
-        return search(db,chat,args["query"].strip(),sort=args.get("sort","relevance"))
-    if args["op"] in ("select","quote"):
-        return selection(db,chat,args)
-    raise ValueError("未知操作。")
+    if op == 'project':
+        return project_sessions(db, args['project'], args.get('offset', 0), args.get('framework', 'dsh'))
+    if op == 'import_chatgpt':
+        from origins import import_chatgpt
+        result = import_chatgpt(db, args['payload'], store_external)
+        try:
+            personal_vocab.sync(db)
+        except Exception as exc:
+            personal_vocab._record_error(db, exc)
+        return result
+    if op == 'ingest':
+        from extra_sources import ingest_bohrium
+
+        def report(source, state, note='', documents=0, failed=0, older=0):
+            index_store.check_authority(db, authority)
+            return index_store.record_source(db, source, state, note, documents, failed, older)
+
+        result = _call_compatible(ingest_bohrium, db, args.get('packet', args), store_external,
+                                  index_store.remove_source, report=report, authority=authority)
+        try:
+            personal_vocab.sync(db)
+        except Exception as exc:
+            personal_vocab._record_error(db, exc)
+        return result
+    if op == 'vocab':
+        return personal_vocab.manage(db, args)
+    if op == 'vocab_decide':
+        return personal_vocab.decide(db, args)
+    if op == 'vocab_pause':
+        return personal_vocab.set_settings(db, args, pause=True)
+    if op == 'vocab_settings':
+        return personal_vocab.set_settings(db, args, pause=False)
+    if op == 'vocab_clear':
+        return personal_vocab.clear(db)
+    if op == 'vocab_rebuild':
+        return personal_vocab.rebuild(db)
+    if op in ('reports', 'report', 'vectors'):
+        import nightly
+        if op == 'reports':
+            import minilm
+            return dict(nightly.list_reports(db), frameworks=names(db), minilm=minilm.coverage(db))
+        if op == 'report':
+            return nightly.read_report(db, args['day'])
+        from session_search import concepts
+        import minilm
+        result = nightly.vector_search(db, args['query'], terms, args.get('day'),
+                                       concepts(db, args['query'], terms), args.get('sort', 'relevance'))
+        index = index_store.index_state(db)
+        result['index'] = index
+        result['status'] = 'choose' if result.get('hits') else (
+            'updating' if index['state'] == 'updating' else
+            'not_built' if index['state'] == 'not_built' else
+            'partial' if index['state'] == 'partial' else 'no_matches')
+        return result
+    raise ValueError('未知操作。')
+
+
+def _safe_error(exc):
+    message = str(exc)
+    try:
+        from redact import mask
+    except ImportError:
+        return message
+    try:
+        return mask(message)[0]
+    except Exception:
+        return '请求失败'
+
+
+def _worker_main(location, root):
+    import concurrent.futures
+    import os
+    import threading
+
+    protocol = sys.stdout
+    sys.stdout = sys.stderr
+    # Windows: a DLL that is being loaded (NumPy, ONNX Runtime) asks for the type of the standard input and waits as long
+    # as another thread reads from it. Requests are read from a private copy, so any thread can load what it needs.
+    requests, nothing = os.dup(0), os.open(os.devnull, os.O_RDONLY)
+    os.set_inheritable(requests, False)
+    os.dup2(nothing, 0)
+    os.close(nothing)
+    output_lock = threading.Lock()
+    active_lock = threading.Lock()
+    active = {}
+    pool = concurrent.futures.ThreadPoolExecutor(max_workers=4)
+    futures = []
+
+    def send(packet):
+        with output_lock:
+            protocol.write(json.dumps(packet, ensure_ascii=False) + '\n')
+            protocol.flush()
+
+    def run(request_id, args, event):
+        db = None
+        with active_lock:
+            active[request_id] = (event, None)
+        try:
+            db = connect(location)
+            with active_lock:
+                active[request_id] = (event, db)
+
+            last_progress = [0.0]
+
+            def report(info):
+                now = time.monotonic()
+                if now - last_progress[0] >= .25:
+                    last_progress[0] = now
+                    send(dict(event='progress', id=request_id, **info))
+
+            if event.is_set():
+                raise RuntimeError('检索已取消')
+            result = dispatch(args, db, root, cancelled=event.is_set, progress=report)
+            if event.is_set():
+                raise RuntimeError('检索已取消')
+            send(dict(id=request_id, result=result))
+        except BaseException as exc:
+            send(dict(id=request_id, error='检索已取消' if event.is_set() else _safe_error(exc)))
+        finally:
+            if db:
+                db.close()
+            with active_lock:
+                active.pop(request_id, None)
+
+    try:
+        with open(requests, encoding='utf-8') as lines:
+            for line in lines:
+                try:
+                    packet = json.loads(line)
+                except (TypeError, json.JSONDecodeError):
+                    send(dict(id=None, error='请求格式无效'))
+                    continue
+                if not isinstance(packet, dict):
+                    send(dict(id=None, error='请求格式无效'))
+                    continue
+                if 'cancel' in packet:
+                    with active_lock:
+                        item = active.get(packet['cancel'])
+                    if item:
+                        item[0].set()
+                        if item[1]:
+                            item[1].interrupt()
+                    continue
+                request_id = packet.get('id')
+                args = packet.get('args')
+                if type(request_id) is not int or not isinstance(args, dict):
+                    send(dict(id=request_id, error='请求参数无效'))
+                    continue
+                event = threading.Event()
+                with active_lock:
+                    active[request_id] = (event, None)
+                futures.append(pool.submit(run, request_id, args, event))
+    finally:
+        with active_lock:
+            tasks = list(active.values())
+        for event, db in tasks:
+            event.set()
+            if db:
+                with contextlib.suppress(sqlite3.ProgrammingError):
+                    db.interrupt()
+        _, pending = concurrent.futures.wait(futures, timeout=.35)
+        if pending:
+            os._exit(0)
+        pool.shutdown(wait=False, cancel_futures=True)
 
 
 if __name__ == "__main__":
-    sys.stdin.reconfigure(encoding="utf-8")
-    sys.stdout.reconfigure(encoding="utf-8")
-    home = Path(os.getenv("DSH_HOME") or Path.home()/".dsh")
-    location = Path(os.getenv("AGENT_MEMORY_DIR") or Path(os.environ.get("LOCALAPPDATA",Path.home()))/"AgentSessionMemory")
-    def execute(args):
-        with contextlib.closing(connect(location/"history-v1.sqlite")) as db:
-            return dispatch(args, db,home/"sessions")
-    if '--search-worker' in sys.argv:
-        for line in sys.stdin:
-            packet=json.loads(line)
-            try:
-                reply=dict(id=packet['id'],result=execute(packet['args']))
-            except Exception as exc:
-                reply=dict(id=packet['id'],error=str(exc))
-            print(json.dumps(reply,ensure_ascii=False),flush=True)
+    sys.stdin.reconfigure(encoding='utf-8')
+    sys.stdout.reconfigure(encoding='utf-8')
+    if os.environ.get('AGENT_MEMORY_HOST') == 'bohrium':
+        home = Path.home() / '.dsh'
     else:
-        print(json.dumps(execute(json.load(sys.stdin)),ensure_ascii=False))
+        home = Path(os.getenv('DSH_HOME') or Path.home() / '.dsh')
+    location = Path(os.getenv('AGENT_MEMORY_DIR') or
+                    Path(os.environ.get('LOCALAPPDATA', Path.home())) / 'AgentSessionMemory')
+    database = location / 'history-v1.sqlite'
+    root = home / 'sessions'
+    if '--search-worker' in sys.argv:
+        _worker_main(database, root)
+    else:
+        protocol = sys.stdout
+        sys.stdout = sys.stderr
+        try:
+            args = json.load(sys.stdin)
+            with contextlib.closing(connect(database)) as db:
+                # A single call has no host that reads new conversations for it.
+                if args.get('op') in ('search', 'pair_search', 'recent'):
+                    dispatch(dict(op='sync', kind='startup'), db, root)
+                reply = dispatch(args, db, root)
+        except BaseException as exc:
+            reply = dict(error=_safe_error(exc))
+        finally:
+            sys.stdout = protocol
+        from redact import outbound
+        print(json.dumps(outbound(reply), ensure_ascii=False))

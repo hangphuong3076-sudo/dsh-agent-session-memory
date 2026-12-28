@@ -1,14 +1,17 @@
 """Incrementally index the local transcripts of supported desktop agents."""
-from extra_sources import DETECTED, chatgpt, chatlab, evoscientist
-from contextlib import closing
+from extra_sources import (DETECTED, Scan, bohrium, bohrium_database, bohrium_rows, chatgpt, chatlab, evoscientist,
+                           ingest_bohrium, readonly, why)
 from datetime import datetime
-import io
+from fnmatch import fnmatch
+from functools import partial
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 
-import zstandard
+from index_store import short_stamp
+from redact import summarize
 
 
 NAMES = {'codex':'Codex', 'kimi':'Kimi Code', 'workbuddy':'WorkBuddy', 'claude':'Claude Code',
@@ -35,43 +38,35 @@ def plain(content):
 def metadata(path, sql):
     if not path.is_file():
         return {}
-    with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True)) as db:
-        db.row_factory=sqlite3.Row
+    with readonly(path) as db:
         return {r['id']:dict(r) for r in db.execute(sql)}
 
 
 def timestamp(value):
-    if isinstance(value,(int,float)):
-        return int(value if value>1e11 else value*1000)
-    if value:
-        try:
+    try:
+        if isinstance(value,(int,float)):
+            return int(value if value>1e11 else value*1000)
+        if value:
             return int(datetime.fromisoformat(value.replace('Z','+00:00')).timestamp()*1000)
-        except ValueError:
-            pass
+    except (ValueError,OverflowError,AttributeError,OSError):
+        pass
     return 0
+
+
+def uuid6_timestamp(value):
+    from uuid import UUID
+    try:
+        value = UUID(str(value))
+        timestamp = (value.time_low << 28) | (value.time_mid << 12) | (value.time_hi_version & 0xfff)
+        return (timestamp - 0x01b21dd213814000) // 10000 if value.version == 6 else 0
+    except (ValueError,TypeError,AttributeError):
+        return 0
 
 
 def tool_operation(tool,args,when=None,reported_error=None,join_command=False):
     if not isinstance(tool,str) or not tool or tool.startswith('memory_'):
         return None
-    if isinstance(args,str):
-        try:
-            args=json.loads(args)
-        except ValueError:
-            args={'command':args}
-    if isinstance(args,list) and join_command:
-        args={'command':args}
-    target=''
-    if isinstance(args,dict):
-        for key in ('path','file_path','filePath','command'):
-            value=args.get(key)
-            if isinstance(value,str):
-                target=value
-                break
-            if key=='command' and join_command and isinstance(value,list):
-                target=' '.join(str(part) for part in value)
-                break
-    return dict(tool=tool,target=target[:240],time=timestamp(when),
+    return dict(tool=tool,target=summarize(tool,args,join_command),time=timestamp(when),
                 reported_error=reported_error if isinstance(reported_error,bool) else None)
 
 
@@ -83,32 +78,78 @@ def operation_status(status):
     return None
 
 
-def lines(path):
+def decoder():
+    """Starts the decoder of one zstd frame, or None when this Python has none. Both libraries work alike here."""
+    try:
+        from compression import zstd
+        return zstd.ZstdDecompressor
+    except ImportError:
+        pass
+    try:
+        import zstandard
+    except ImportError:
+        return None
+    return lambda:zstandard.ZstdDecompressor().decompressobj()
+
+
+def lines(path,issues):
+    """Numbered lines of a log as bytes. A compressed log may end inside a frame, then `issues` says so."""
     with path.open('rb') as raw:
-        stream=zstandard.ZstdDecompressor().stream_reader(raw) if path.suffix=='.zst' else raw
-        with io.TextIOWrapper(stream,encoding='utf-8') as reader:
-            for i,line in enumerate(reader,1):
-                if not line.strip():
-                    continue
-                yield i,line
+        if path.suffix not in ('.zst','.zstd'):
+            yield from enumerate(raw,1)
+            return
+        start=decoder()
+        if start is None:
+            raise ValueError('读取压缩会话需要 zstandard，请运行：python -m pip install zstandard')
+        number=0;rest=[];frame=None
+        while block:=raw.read(65536):
+            while block:
+                frame=frame or start()
+                try:
+                    text=frame.decompress(block)
+                except Exception as exc:
+                    raise ValueError('压缩日志已损坏') from exc
+                block,frame=(frame.unused_data,None) if frame.eof else (b'',frame)
+                *full,last=text.split(b'\n')
+                for line in full:
+                    number+=1
+                    yield number,b''.join((*rest,line,b'\n'))
+                    rest=[]
+                rest.append(last)
+        if any(rest):
+            yield number+1,b''.join(rest)
+        issues['cut']=frame is not None
 
 
-def parse_file(source,path,info):
+class Delegated(Exception):
+    """The log belongs to a subagent. Its parent session already tells the story."""
+
+
+# Codex puts these in front of what the user typed.
+CONTEXT=re.compile(r'\s*(?:<(?:environment_context|user_instructions|permissions|instructions|turn_aborted|skill|INSTRUCTIONS)\b|# AGENTS\.md instructions)')
+
+
+def parse_file(source,path,info,issues=None):
+    """What was said and done in one log. A Codex log without event messages is read again for the same words in its response items."""
+    before=dict(issues or {})
+    result=_parse(source,path,info,issues)
+    missing={'user','assistant'}-{r[1] for r in result[0]} if source=='codex' else set()
+    if missing:
+        if issues is not None:issues.clear();issues.update(before)
+        result=_parse(source,path,info,issues,missing)
+    return result
+
+
+def _parse(source,path,info,issues=None,replies=frozenset()):
+    issues={} if issues is None else issues
     rows=[]
     operations=[]
     calls={}
     title=info.get('title') or ''
     cwd=info.get('cwd') or ''
     updated=0
-    for i,line in lines(path):
-        # Skip large Codex tool responses before JSON decoding.
-        if source=='codex':
-            head=line[:220]
-            call_line='"response_item"' in head and any(
-                marker in head for marker in ('"function_call"','"custom_tool_call"','"local_shell_call"'))
-            if not any(key in head for key in ('"session_meta"','"event_msg"')) and not call_line:
-                continue
-        o=json.loads(line)
+    def event(i,o):
+        nonlocal title,cwd,updated
         t=o.get('type')
         role=None
         body=''
@@ -117,7 +158,7 @@ def parse_file(source,path,info):
             m=o.get('payload') or {}
             if t=='session_meta':
                 if isinstance(m.get('source'),dict) and 'subagent' in m['source']:
-                    return [],cwd,title,0
+                    raise Delegated
                 cwd=cwd or m.get('cwd','')
             if t=='event_msg':
                 role={'user_message':'user','agent_message':'assistant'}.get(m.get('type'))
@@ -128,6 +169,10 @@ def parse_file(source,path,info):
                     if role:
                         ident=item.get('id') or ident
                         body=plain(item.get('content'))
+            elif t=='response_item' and m.get('type')=='message' and m.get('role') in replies:
+                role=m['role'];ident=m.get('id') or ident
+                body=plain(m.get('content'))
+                if role=='user' and CONTEXT.match(body or ''):return
             elif t=='response_item' and m.get('type') in ('function_call','custom_tool_call','local_shell_call'):
                 args=m.get('arguments',m.get('input',m.get('command')))
                 op=tool_operation(m.get('name') or ('local_shell' if m.get('type')=='local_shell_call' else None),
@@ -145,7 +190,7 @@ def parse_file(source,path,info):
                     op=tool_operation(call.get('name'),call.get('arguments'),o.get('timestamp'))
                     if op:operations.append(op)
                 if role=='user' and meta.get('source')!='input':
-                    continue
+                    return
                 body=plain(m.get('content'))
         elif source=='workbuddy':
             cwd=cwd or o.get('cwd','')
@@ -163,7 +208,7 @@ def parse_file(source,path,info):
                     operations.append(op)
         else:
             if o.get('isSidechain') or o.get('isMeta'):
-                continue
+                return
             cwd=cwd or o.get('cwd','')
             if source=='claude':
                 msg=o.get('message') or {}
@@ -195,136 +240,188 @@ def parse_file(source,path,info):
             occurred=timestamp(o.get('timestamp') or o.get('time'))
             rows.append((ident,role,body,occurred))
             updated=max(updated,occurred)
+    for i,line in lines(path,issues):
+        if not line.strip():
+            continue
+        # Skip large Codex tool responses before JSON decoding.
+        if source=='codex':
+            head=line[:900].decode('utf-8','ignore')[:220]
+            call_line='"response_item"' in head and any(
+                marker in head for marker in ('"function_call"','"custom_tool_call"','"local_shell_call"'))
+            if not any(key in head for key in ('"session_meta"','"event_msg"')) and not call_line and not (replies and '"response_item"' in head and '"message"' in head):
+                continue
+        try:
+            event(i,json.loads(line.decode('utf-8-sig')))
+        except Delegated:
+            return [],cwd,title,0,[]
+        except (ValueError,TypeError,AttributeError,KeyError):
+            # The last line may still be in the middle of being written.
+            if line.endswith(b'\n'):
+                issues['skipped']=issues.get('skipped',0)+1
     return rows,cwd,title,updated,operations
 
 
-def file_index(source,home,db,store,remove):
+def listing(root,patterns):
+    """Paths like those of Path.glob, together with every folder that could not be read. Path.glob hides them."""
+    found=[];errors=[];opened=missing=0
+    for pattern in patterns:
+        level=[root];parts=pattern.split('/')
+        for n,part in enumerate(parts):
+            if '*' not in part:
+                level=[folder/part for folder in level]
+                continue
+            following=[];named=n and '*' not in parts[n-1]
+            for folder in level:
+                try:
+                    with os.scandir(folder) as entries:
+                        following+=[folder/e.name for e in entries if fnmatch(e.name,part) and (n==len(parts)-1 or e.is_dir())]
+                    opened+=bool(named)
+                except OSError as exc:
+                    if isinstance(exc,FileNotFoundError) and not os.path.lexists(folder):missing+=bool(named)
+                    else:errors.append(exc)
+            level=following
+        found+=level
+    # The third value: the client is installed, but no folder that could hold sessions exists.
+    return found,errors,missing and not opened
+
+
+def file_index(source,home,db,store,remove,report=None,progress=None):
     folder,patterns=LAYOUTS[source]
     root=home/folder
+    scan=Scan(source,db,store,remove,report)
     if not root.is_dir():
-        return '未发现会话目录'
+        return scan.absent('未发现会话目录')
     index={}
-    if source=='codex':
-        index=metadata(home/'.codex/state_5.sqlite','SELECT id,cwd,title,source FROM threads')
-    elif source=='workbuddy':
-        index=metadata(home/'.workbuddy/workbuddy.db','SELECT id,cwd,coalesce(nullif(custom_title,\'\'),title) AS title,deleted_at FROM sessions')
-    known=dict(db.execute('SELECT path,stamp FROM sources WHERE path LIKE ?',(source+'://%',)))
-    operation_stamps=dict(db.execute('SELECT path,stamp FROM operation_sources WHERE path LIKE ?',(source+'://%',)))
-    live=set()
-    failed=0
-    for pattern in patterns:
-        for path in root.glob(pattern):
-            if path.suffix not in ('.zst','.jsonl'):continue
-            ident=path.stem
-            side=None
-            if source=='codex':
-                ident=path.name.split('.jsonl')[0][-36:]
-            elif source=='kimi':
-                side=path.parents[2]/'state.json'
-                ident=path.parents[2].name.removeprefix('session_')
-            elif source=='pi':
-                ident=path.stem.rsplit('_',1)[-1]
-            info=index.get(ident,{})
-            if info.get('deleted_at') is not None or 'subagent' in str(info.get('source','')):
-                continue
-            key=source+'://'+ident
-            live.add(key)
-            try:
-                stat=path.stat()
-                stamp=f"2:{stat.st_mtime_ns}:{stat.st_size}:{info.get('title','')}"
-                if side is not None and side.is_file():
-                    stamp+=':'+str(side.stat().st_mtime_ns)
-                changed=known.get(key)!=stamp
-                operations_changed=operation_stamps.get(key)!=stamp
-                if not changed and not operations_changed:continue
-                if side is not None and side.is_file():
+    try:
+        if source=='codex':
+            index=metadata(home/'.codex/state_5.sqlite','SELECT id,cwd,title,source FROM threads')
+        elif source=='workbuddy':
+            index=metadata(home/'.workbuddy/workbuddy.db','SELECT id,cwd,coalesce(nullif(custom_title,\'\'),title) AS title,deleted_at FROM sessions')
+    except (sqlite3.Error,OSError) as exc:
+        index=None
+        scan.gaps.append(f'会话标题库读取失败（{why(exc)}）')
+    paths,errors,hollow=listing(root,patterns)
+    if errors:
+        scan.gaps.append(f'{len(errors)} 个目录读取失败（{why(errors[0])}）')
+    if hollow and scan.known:
+        scan.gaps.append('未找到会话目录，读取失败')
+    logs=[];lost={}
+    # Earlier versions read nothing from some Codex logs. They are read once more although the file is the same.
+    silent={r[0] for r in db.execute("SELECT path FROM sources s WHERE path LIKE 'codex://%' AND NOT EXISTS (SELECT 1 FROM messages m WHERE m.path=s.path)")} if source=='codex' else ()
+    for path in paths:
+        if path.suffix not in ('.zst','.jsonl'):continue
+        ident=path.stem
+        side=None
+        if source=='codex':
+            ident=path.name.split('.jsonl')[0][-36:]
+        elif source=='kimi':
+            side=path.parents[2]/'state.json'
+            ident=path.parents[2].name.removeprefix('session_')
+        elif source=='pi':
+            ident=path.stem.rsplit('_',1)[-1]
+        info=(index or {}).get(ident,{})
+        if info.get('deleted_at') is not None or 'subagent' in str(info.get('source','')):
+            continue
+        key=source+'://'+ident
+        try:
+            logs.append((path.stat(),path,key,ident,info,side))
+        except OSError as exc:
+            # Kimi creates the folder of a session before its log.
+            if not (source=='kimi' and isinstance(exc,FileNotFoundError)):lost[key]=exc
+    # New chats become searchable first. Of two logs with the same id the newer one counts.
+    ordered=sorted(logs,key=lambda log:(-log[0].st_mtime_ns,str(log[1])))
+    for number,(stat,path,key,ident,info,side) in enumerate(ordered,1):
+        if progress:progress(dict(phase='scan',source=source,done=number-1,total=len(ordered)))
+        if key in scan.live:continue
+        if scan.outside(key,stat.st_mtime_ns//1_000_000):continue
+        stamp=f"{'2r' if key in silent else 2}:{stat.st_mtime_ns}:{stat.st_size}:"
+        if index is None:
+            # Without the title store an unchanged log keeps its title, and an unknown WorkBuddy log may be a deleted chat.
+            scan.live.add(key)
+            if (scan.known.get(key) or '').startswith(stamp) or source=='workbuddy' and key not in scan.known:continue
+        stamp+=info.get('title') or ''
+        if side is not None:
+            try:stamp+=':'+str(side.stat().st_mtime_ns)
+            except OSError:side=None
+        stamp=short_stamp(stamp)
+        if not scan.stale(key,stamp):continue
+        issues={}
+        try:
+            if side is not None:
+                try:
                     info=json.loads(side.read_text(encoding='utf-8-sig'))
-                rows,cwd,title,updated,operations=parse_file(source,path,info)
-                title=title or next((b[:100] for _,r,b,_ in rows if r=='user'),'未命名会话')
-                if changed:
-                    store(db,key,stamp,source+':'+ident,cwd or '',title,updated or int(stat.st_mtime*1000),rows,operations)
-                else:
-                    from memory import store_operations
-                    with db:
-                        store_operations(db,key,stamp,operations)
-            except (OSError,UnicodeError,ValueError,zstandard.ZstdError):
-                failed+=1
-    with db:
-        for key in known.keys()-live:
-            remove(db,key)
-    return f'已扫描；{failed} 个文件读取失败' if failed else '已扫描本地会话'
+                    if not isinstance(info,dict):raise ValueError
+                except ValueError:
+                    known=db.execute('SELECT title,cwd FROM sources WHERE path=?',(key,)).fetchone()
+                    info=dict(title=known[0],cwd=known[1]) if known else {}
+                    issues['skipped']=1
+            rows,cwd,title,updated,operations=parse_file(source,path,info,issues)
+            if path.stat().st_size<stat.st_size:raise ValueError('日志在读取时被改写')
+            if not rows and issues.get('skipped'):raise ValueError('没有可读取的记录')
+            if issues.get('cut'):
+                from memory import ref
+                if not scan.references(key)<={ref(r[0],0,r[2]) for r in rows}:raise ValueError('压缩日志不完整')
+            if not rows and scan.emptied(key,stamp):raise ValueError('日志突然变为空')
+        except (OSError,ValueError,TypeError,AttributeError,KeyError) as exc:
+            scan.fail(exc)
+            continue
+        scan.skipped+=issues.get('skipped',0)+bool(issues.get('cut'))
+        title=title or next((b[:100] for _,r,b,_ in rows if r=='user'),'未命名会话')
+        scan.save(key,stamp,source+':'+ident,cwd,title[:200],updated or int(stat.st_mtime*1000),rows,operations)
+    if progress and ordered:progress(dict(phase='scan',source=source,done=len(ordered),total=len(ordered)))
+    for key in sorted(lost.keys()-scan.live):
+        scan.live.add(key)
+        scan.fail(lost[key])
+    return scan.finish('已扫描本地会话')
 
 
-def bohrium(home,db,store,remove):
-    path=home/'.bohrium/brain.db'
-    if not path.is_file():return '未发现本地会话库'
-    with closing(sqlite3.connect(path.resolve().as_uri()+'?mode=ro',uri=True)) as src:
-        src.row_factory=sqlite3.Row
-        src.execute('BEGIN')
-        known=dict(db.execute("SELECT path,stamp FROM sources WHERE path LIKE 'bohrium://%'"))
-        operation_stamps=dict(db.execute("SELECT path,stamp FROM operation_sources WHERE path LIKE 'bohrium://%'"))
-        live=set()
-        for s in src.execute("""SELECT s.id,s.updated_at,s.workspace_path,(SELECT max(seq) FROM events WHERE session_id=s.id) last_seq
-                              FROM sessions s WHERE s.parent_session_id IS NULL"""):
-            key='bohrium://'+s['id']
-            live.add(key)
-            stamp=f"{s['updated_at']}:{s['last_seq']}"
-            changed=known.get(key)!=stamp
-            operations_changed=operation_stamps.get(key)!=stamp
-            if not changed and not operations_changed:continue
-            rows=[];title=''
-            operations=[];calls={}
-            for e in src.execute("""SELECT seq,type,data FROM events WHERE session_id=? AND type IN
-                       ('user/message','assistant/message','session/title','tool/call','tool/result') ORDER BY seq""",(s['id'],)):
-                event=json.loads(e['data'])
-                data=event.get('data') or {}
-                if e['type']=='tool/call':
-                    calls[data.get('callId')]=(data.get('name'),data.get('arguments'))
-                    continue
-                if e['type']=='tool/result':
-                    msg=data.get('message') or {}
-                    name,args=calls.pop(msg.get('toolCallId') or (msg.get('source') or {}).get('callId'),(None,{}))
-                    error=msg.get('isError') if isinstance(msg.get('isError'),bool) else None
-                    if error is None and data.get('error'):
-                        error=True
-                    op=tool_operation(name,args,event.get('time'),error)
-                    if op:
-                        operations.append(op)
-                    continue
-                if not changed:
-                    continue
-                if e['type']=='session/title':
-                    title=data.get('title') or title
-                    continue
-                role=e['type'].split('/')[0]
-                if role=='user' and (data.get('source') or {}).get('kind')!='user':continue
-                body=plain((data.get('message') or data).get('content'))
-                if body.strip():rows.append((str(e['seq']),role,body,timestamp(event.get('time'))))
-            if changed:
-                store(db,key,stamp,'bohrium:'+s['id'],s['workspace_path'] or '',
-                      title or next((r[2][:100] for r in rows if r[1]=='user'),'未命名会话'),
-                      timestamp(s['updated_at']),rows,operations)
-            else:
-                from memory import store_operations
-                with db:
-                    store_operations(db,key,stamp,operations)
-        with db:
-            for key in known.keys()-live:remove(db,key)
-    return '已扫描本地会话库'
+def host_managed():
+    """The Bohrium host supplies only its currently authorized sessions through ingest."""
+    return os.environ.get('AGENT_MEMORY_HOST','dsh') == 'bohrium'
 
 
-def sync_native(db,store,remove):
+def sync_native(db,store,remove,enabled=None,report=None,progress=None):
     home=Path(os.environ.get('AGENT_MEMORY_USER_DIR') or Path.home())
     coverage={}
     readers={'bohrium':bohrium,'chatlab':chatlab,'evoscientist':evoscientist,'chatgpt':chatgpt}
     for source in [*NAMES,'chatgpt']:
-        try:
-            if source in readers:
-                coverage[source]=readers[source](home,db,store,remove)
+        if enabled and not enabled(source):
+            coverage[source]='未启用'
+            if report:report(source,'disabled')
+            continue
+        if source=='bohrium' and host_managed():
+            # Ingest already recorded this source's state from the authorized packet; an unconditional
+            # "ok" here would overwrite a partial or failed authorization result. Carry that state
+            # into the coverage dictionary so summaries and nightly runs keep reporting it.
+            row=db.execute("SELECT state,note,documents,failed FROM source_state WHERE source='bohrium'").fetchone()
+            state=row['state'] if row and row['state'] in ('ok','partial','failed','never','disabled') else 'never'
+            note=(row['note'] if row else '') or ''
+            if state in ('partial','failed'):
+                coverage[source]=note or '读取失败'
+            elif state=='ok':
+                coverage[source]=note or '已接收玻尔会话'
             else:
-                coverage[source]=file_index(source,home,db,store,remove)
-        except (sqlite3.Error,OSError,ValueError,ImportError) as exc:
-            coverage[source]='读取失败：'+str(exc)
+                coverage[source]='等待授权会话'
+            older_row=db.execute("SELECT value FROM index_meta WHERE key='index_older'").fetchone()
+            try:older=json.loads(older_row[0] or '{}').get(source,0) if older_row else 0
+            except (TypeError,json.JSONDecodeError,AttributeError):older=0
+            if type(older) is not int or older<1:older=0
+            if report:
+                values=(source,state,note,(row['documents'] or 0) if row else 0,(row['failed'] or 0) if row else 0)
+                report(*values,older) if older else report(*values)
+            continue
+        try:
+            read=readers.get(source) or partial(file_index,source)
+            if source in ('bohrium','chatlab','evoscientist'):
+                if progress:progress(dict(phase='scan',source=source,done=0,total=1))
+                coverage[source]=read(home,db,store,remove,report)
+                if progress:progress(dict(phase='scan',source=source,done=1,total=1))
+            else:
+                coverage[source]=read(home,db,store,remove,report,progress=progress)
+        except (OSError,ValueError,ImportError,TypeError,AttributeError,KeyError) as exc:
+            # Database errors of a client were handled by its reader. What is left concerns our own index and stops the scan.
+            coverage[source]='读取失败：'+why(exc)
+            if report:report(source,'failed',coverage[source],0,1)
     for source,(_,folder,note) in DETECTED.items():
         if (home/folder).is_dir():
             coverage[source]=note

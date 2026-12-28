@@ -1,0 +1,6 @@
+- insert:
+    - id: agent-session-memory
+      name: scix-agent-session-memory
+      config:
+        python: ''
+        nightlyHour: 23

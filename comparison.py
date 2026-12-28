@@ -2,13 +2,16 @@
 import re
 
 from archives import names
+from handoff import Shape, Mask, collect as decisions
+import lexicon
 from nightly import group_for
+from statements import classify
 
 # These labels align related vocabulary across clients. Other subjects use shared terms.
 TOPICS = {
     '联网与部署':r'云端|云服务|云模型|远程服务|离线|本地模型|联网|cloud|offline|on.device',
     '预算与成本':r'预算|成本|费用|元以内|免费|budget|cost',
-    '输出格式':r'导出|格式|\b(?:svg|png|pdf|csv|jsonl?|markdown)\b',
+    '输出格式':r'导出|格式|(?<![a-z])(?:svg|png|pdf|csv|xlsx|xls|tsv|jsonl?|markdown|docx|pptx)(?![a-z])',
     '性能与资源':r'延迟|吞吐|显存|内存|耗时|性能|latency|memory usage',
     '交付与推送':r'推送|发布|交付|\b(?:push|publish|deploy)\b',
     '存储与检索':r'索引|检索|向量|数据库|sqlite|postgres|embedding',
@@ -53,6 +56,17 @@ def constraints(text):
     return facts
 
 
+def decided(quote,facts):
+    """Whether a user sentence is a change, whether it is a requirement, and its typed values, by the same rules as the handoff."""
+    said=classify('user',quote)
+    ops=[op for op in said['ops'] if op['op'] in ('want','only','drop')]
+    changed=any(op['turn'] or op['op']=='drop' for op in ops) or said['act'] in ('revise','cancel') and bool(REVISION.search(quote))
+    for slot in dict.fromkeys(op['slot'] for op in ops if op['op']!='drop' and op['slot']!='network'):
+        label=lexicon.TOPICS[slot]['label']
+        facts.setdefault(label,label+' '+'、'.join(op['value'] for op in ops if op['slot']==slot and op['op']!='drop'))
+    return changed,bool(ops) or said['act'] in ('require','revise','cancel'),facts
+
+
 def collect(db,source,side,tokenize,query):
     records=[]
     q=set(tokenize(query))
@@ -67,13 +81,12 @@ def collect(db,source,side,tokenize,query):
             if fenced or not quote or quote.startswith('>'):continue
             role=msg['role']
             # Quoted or hypothetical changes should not become a user decision.
-            changed=(role=='user' and bool(REVISION.search(quote)) and not quoted_or_question(quote))
-            facts=constraints(quote) if role=='user' else {}
+            changed,asked,facts=decided(quote,constraints(quote)) if role=='user' else (False,False,{})
             lanes=[]
             if role=='document':
                 lanes=[LANES[3]]
             else:
-                if role=='user' and (changed or facts or REQUIRE.search(quote)):lanes.append(LANES[0])
+                if role=='user' and (asked or facts or REQUIRE.search(quote)):lanes.append(LANES[0])
                 if PROPOSAL.search(quote) and (role=='assistant' or re.search(r'方案|建议|采用',quote)):lanes.append(LANES[1])
                 if REASON.search(quote):lanes.append(LANES[2])
                 if not lanes:lanes=[LANES[4]]
@@ -86,8 +99,7 @@ def collect(db,source,side,tokenize,query):
                 anchor=REVISION.search(quote) or REQUIRE.search(quote) or REASON.search(quote)
                 start=max(0,anchor.start()-90) if anchor else 0
                 citation.update(quote=quote[start:start+360],offset=offset+start)
-                if changed and not REVISION.search(citation['quote']):changed=False
-                facts=constraints(citation['quote']) if facts else {}
+                changed,_,facts=decided(citation['quote'],constraints(citation['quote'])) if changed or facts else (False,False,{})
             records.append(dict(cite=citation,lanes=lanes,tokens=tokens,topics=topics,change=changed,order=(msg['id'],offset),
                                 facts=facts,
                                 rank=(len(q & tokens), bool(topics), bool(REASON.search(quote)), msg['id'])))
@@ -97,7 +109,7 @@ def collect(db,source,side,tokenize,query):
 def affinity(a,b):
     shared=a['tokens'] & b['tokens']
     lexical=len(shared)/max(1,len(a['tokens'] | b['tokens']))
-    return (0.6 if a['topics'] & b['topics'] else 0)+lexical
+    return (0.6 if a['topics'] & b['topics'] or a['facts'].keys() & b['facts'].keys() else 0)+lexical
 
 
 def comparable(a,b):
@@ -157,7 +169,7 @@ def changes(records,same_project):
                 if earlier['order']>=later['order']:continue
             elif not (same_project and old['time'] and new['time'] and old['time']<new['time']):continue
             if LANES[0] not in earlier['lanes']:continue
-            if quoted_or_question(old['quote']):continue
+            if quoted_or_question(old['quote']) and not earlier['facts']:continue
             if not later['change'] and not (earlier['facts'].keys() & later['facts'].keys()):continue
             score=affinity(earlier,later)
             if score>=0.2:eligible.append((earlier,score))
@@ -181,17 +193,28 @@ def changes(records,same_project):
     return found
 
 
+def ledger(db,sources,query,tokenize):
+    """What holds across both sessions. The items look like those of the handoff, cited as A and B."""
+    rows=[dict(src,label=None) for src in sources]
+    _,found=decisions(db,tokenize,query,rows,rows)
+    shape=Shape(names(db),(12,6,500),{r['sid'] for r in rows},Mask())
+    for side,row in zip('AB',rows):shape.key(row)['key']=side
+    return {name:[shape.item(item,True) for item in found[name][:12]] for name in ('current','superseded','pending','conflicts')}
+
+
 def compare(db,left_id,right_id,query,tokenize,infer):
     if not left_id or left_id==right_id:raise ValueError('请选择两个不同的会话')
-    sessions=[];records=[];groups=[];labels=names(db)
+    sessions=[];records=[];groups=[];sources=[];labels=names(db)
     for side,sid in [('A',left_id),('B',right_id)]:
         src=db.execute("""SELECT s.*,c.label FROM catalog_v5 s LEFT JOIN categories c
             ON c.framework=s.framework AND c.project_key=s.project_key WHERE sid=?""",(sid,)).fetchone()
         if not src:raise ValueError('选中的会话已不在索引中，请重新搜索')
         sessions.append(dict(side=side,session=sid,title=src['title'],project=src['cwd'],framework=labels[src['framework']]))
-        groups.append(group_for(src,infer)[0])
+        groups.append(group_for(src,infer)[0]);sources.append(src)
         records.append(collect(db,src,side,tokenize,query))
     revisions=changes(records[0]+records[1],groups[0]==groups[1])
+    same=groups[0]==groups[1]
     return dict(sessions=sessions,changes=revisions[-12:],change_count=len(revisions),
-                sections=[dict(name=lane,rows=align(*records,lane)) for lane in LANES])
-
+                sections=[dict(name=lane,rows=align(*records,lane)) for lane in LANES],
+                ledger=ledger(db,sources,query,tokenize) if same else {},
+                ledger_note='' if same else '两个会话不属于同一个项目，没有合并要求。')

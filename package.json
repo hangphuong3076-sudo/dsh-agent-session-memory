@@ -1,15 +1,36 @@
 {
   "name": "dsh-agent-session-memory",
-  "version": "0.9.0",
+  "version": "0.15.0",
+  "bin": {
+    "asm": "./headless.js"
+  },
   "description": "跨 Agent 会话汇总、全文检索与方案比较",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "main": "index.js",
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": "*"
+  },
   "files": [
     "index.js",
+    "host-core.js",
+    "log-format.js",
+    "model-auto.js",
+    "tool-render.js",
+    "headless.js",
     "memory.py",
+    "index_store.py",
+    "evidence.py",
+    "lexicon.py",
+    "handoff.py",
+    "statements.py",
+    "settings.py",
+    "redact.py",
+    "tfidf.py",
     "cordis.patch.yml",
     "requirements.txt",
+    "requirements-optional.txt",
     "client.js",
     "locale",
     "origins.py",
@@ -20,13 +41,19 @@
     "nightly.py",
     "comparison.py",
     "session_search.py",
+    "personal_vocab.py",
+    "index_admin.py",
+    "model-wake.js",
     "aliases.example.json",
     "dictionary.sqlite",
+    "LICENSE",
     "DICTIONARY-LICENSE.txt",
     "search-worker.js",
     "minilm.py",
     "fetch_minilm.py",
-    "install-minilm.ps1"
+    "install-minilm.ps1",
+    "install-minilm.py",
+    "vendor"
   ],
   "dsh": {
     "bundle": {

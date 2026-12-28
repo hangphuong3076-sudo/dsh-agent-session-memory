@@ -3,7 +3,6 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta, timezone
 from functools import lru_cache
 from hashlib import sha256
-from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -11,6 +10,8 @@ import re
 import sqlite3
 from contextlib import closing
 
+import tfidf
+import index_store
 from session_search import load_aliases
 
 BEIJING=timezone(timedelta(hours=8))
@@ -30,14 +31,15 @@ the and for to of in is it this that you i we be with on as are can a an
 def dictionary_terms():
     path=Path(__file__).with_name('dictionary.sqlite')
     with closing(sqlite3.connect(path.as_uri()+'?mode=ro&immutable=1',uri=True)) as lex:
-        return frozenset(word for (word,) in lex.execute('SELECT term FROM lex')
-                         if re.fullmatch(HAN+r'{2,8}',word))
+        return frozenset(word for (word,) in lex.execute(
+            "SELECT DISTINCT term FROM lex WHERE length(term) BETWEEN 2 AND 8 AND term NOT GLOB '*[^\u3400-\u9fff]*'"))
 
 
 def report_top_terms(db,day):
     start=datetime.combine(date.fromisoformat(day),datetime.min.time(),BEIJING)
     bounds=(int(start.timestamp()*1000),int((start+timedelta(days=1)).timestamp()*1000))
-    rows=db.execute("""SELECT s.sid,m.body FROM messages m JOIN catalog_v5 s ON s.path=m.path
+    # Text typed by the user can follow a long injected block, so the cut is far above the 2000 characters counted below.
+    rows=db.execute("""SELECT s.sid,substr(m.body,1,100000) FROM messages m JOIN catalog_v5 s ON s.path=m.path
         WHERE m.occurred>=? AND m.occurred<? AND m.role='user'""",bounds)
     alias_groups,_,local_stopwords=load_aliases()
     vocabulary=set(dictionary_terms())
@@ -115,6 +117,11 @@ def ensure_schema(db):
             INSERT OR IGNORE INTO daily_dirty SELECT DISTINCT d.day FROM catalog_v5 s
             JOIN messages m ON m.path=s.path JOIN daily_runs d ON d.day=date(m.occurred/1000,'unixepoch','+8 hours')
             WHERE s.framework=NEW.framework AND s.project_key=NEW.project_key; END;
+        -- BEFORE, because INSERT OR REPLACE takes the previous title and folder away. Unchanged messages may stay in place.
+        CREATE TRIGGER IF NOT EXISTS daily_rename BEFORE INSERT ON sources BEGIN
+            INSERT OR IGNORE INTO daily_dirty SELECT DISTINCT d.day FROM sources s
+            JOIN messages m ON m.path=s.path JOIN daily_runs d ON d.day=date(m.occurred/1000,'unixepoch','+8 hours')
+            WHERE s.path=NEW.path AND (s.title IS NOT NEW.title OR s.cwd IS NOT NEW.cwd); END;
     """)
 
 
@@ -126,7 +133,7 @@ def group_for(row,infer):
         prefix=chr(92)*2+'?'+chr(92)
         if cwd.startswith(prefix) and re.match(r'^[a-zA-Z]:',cwd[len(prefix):]):cwd=cwd[len(prefix):]
         folder=infer(cwd) or Path(cwd)
-        return 'path:'+os.path.normcase(os.path.normpath(str(folder))), str(folder)
+        return 'path:'+index_store.path_key(str(folder)), str(folder)
     return 'session:'+row['sid'], '项目待确认 · '+(row['title'] or row['sid'])
 
 
@@ -198,32 +205,6 @@ def compose(rows,infer):
     return sorted(reports,key=lambda g:-g['messages']),entries,texts
 
 
-def features(texts,tokenize):
-    from sklearn.feature_extraction.text import HashingVectorizer
-    return HashingVectorizer(n_features=4096,analyzer=tokenize,alternate_sign=False,norm=None).transform(texts).tocsr()
-
-
-def encode(texts,tokenize):
-    import numpy as np
-    from sklearn.preprocessing import normalize
-    from sklearn.decomposition import TruncatedSVD
-    from threadpoolctl import threadpool_limits
-    x=features(texts,tokenize)
-    idf=np.log((1+x.shape[0])/(1+np.asarray((x>0).sum(axis=0)).ravel()))+1
-    x.data=1+np.log(x.data)
-    x=normalize(x.multiply(idf).tocsr()).astype('float32')
-    k=min(48,len(texts)-1,int((x.getnnz(axis=0)>0).sum())-1)
-    basis=np.empty((0,x.shape[1]),dtype='float32')
-    latent=np.empty((len(texts),0),dtype='float32')
-    if k>=2:
-        with threadpool_limits(limits=1):
-            svd=TruncatedSVD(n_components=k,random_state=0,n_iter=4)
-            latent=normalize(svd.fit_transform(x));basis=svd.components_
-    out=BytesIO()
-    np.savez_compressed(out,values=x.data,indices=x.indices,indptr=x.indptr,idf=idf.astype('float32'),basis=basis,latent=latent)
-    return out.getvalue()
-
-
 def day_data(db,day):
     start=datetime.combine(date.fromisoformat(day),datetime.min.time(),BEIJING)
     bounds=(int(start.timestamp()*1000),int((start+timedelta(days=1)).timestamp()*1000))
@@ -234,31 +215,76 @@ def day_data(db,day):
         ORDER BY m.occurred,s.sid,m.id""",bounds).fetchall()
 
 
+def day_signature(rows,infer):
+    digest=sha256(VERSION.encode())
+    for row in rows:
+        digest.update(json.dumps([row['framework'],row['sid'],row['role'],row['ref'],row['occurred'],row['title'],group_for(row,infer)],ensure_ascii=False).encode())
+    return digest.hexdigest()
+
+
 def build_day(db,day,now,coverage,partial,infer,tokenize):
-    with db:
-        db.execute('BEGIN IMMEDIATE')
+    closed=day<now.date().isoformat()
+    encoded_coverage=json.dumps(coverage,ensure_ascii=False)
+    for _ in range(3):
         rows=day_data(db,day)
-        digest=sha256(VERSION.encode())
-        for row in rows:
-            digest.update(json.dumps([row['framework'],row['sid'],row['role'],row['ref'],row['occurred'],row['title'],group_for(row,infer)],ensure_ascii=False).encode())
-        signature=digest.hexdigest()
+        signature=day_signature(rows,infer)
         old=db.execute('SELECT signature FROM daily_runs WHERE day=?',(day,)).fetchone()
-        closed=day<now.date().isoformat()
-        encoded_coverage=json.dumps(coverage,ensure_ascii=False)
-        if old and old[0]==signature:
-            db.execute('UPDATE daily_runs SET closed=?,partial=?,coverage=?,built=? WHERE day=?',
-                       (closed,partial,encoded_coverage,now.isoformat(),day))
-        else:
+        changed=not old or old[0]!=signature
+        if changed:
             reports,entries,texts=compose(rows,infer)
-            matrix=encode(texts,tokenize) if texts else b''
-            db.execute('INSERT OR REPLACE INTO daily_content VALUES(?,?,?,?)',(day,json.dumps(reports,ensure_ascii=False),
-                       json.dumps(entries,ensure_ascii=False),matrix))
-            db.execute('INSERT OR REPLACE INTO daily_runs VALUES(?,?,?,?,?,?,?,?,?)',(day,signature,now.isoformat(),
-                       closed,partial,encoded_coverage,len(reports),len(rows),len(entries)))
-        db.execute('DELETE FROM daily_dirty WHERE day=?',(day,))
+            matrix=tfidf.encode(texts,tokenize) if texts else b''
+        with db:
+            # Encoding runs outside the write lock. Store its result only if the day still has the same content.
+            db.execute('BEGIN IMMEDIATE')
+            if day_signature(day_data(db,day),infer)!=signature:continue
+            if changed:
+                db.execute('INSERT OR REPLACE INTO daily_content VALUES(?,?,?,?)',(day,json.dumps(reports,ensure_ascii=False),
+                           json.dumps(entries,ensure_ascii=False),matrix))
+                db.execute('INSERT OR REPLACE INTO daily_runs VALUES(?,?,?,?,?,?,?,?,?)',(day,signature,now.isoformat(),
+                           closed,partial,encoded_coverage,len(reports),len(rows),len(entries)))
+            else:
+                db.execute('UPDATE daily_runs SET closed=?,partial=?,coverage=?,built=? WHERE day=?',
+                           (closed,partial,encoded_coverage,now.isoformat(),day))
+            db.execute('DELETE FROM daily_dirty WHERE day=?',(day,))
+        return
+    raise RuntimeError('整理期间会话仍在变化，稍后会重试')
 
 
-def run_due(db,root,refresh,infer,tokenize,now=None,hour=23):
+def current_partial(db):
+    """A source that is still partial makes every summary and report incomplete, not only today's."""
+    return bool(index_store.index_state(db)['failed'])
+
+
+def ensure_day(db,day,now=None,coverage=None):
+    """Rebuild one cached day after messages under it changed; reads never serve a stale digest."""
+    if not isinstance(day,str):
+        return False
+    try:
+        date.fromisoformat(day)
+    except ValueError:
+        return False
+    row=db.execute('SELECT coverage FROM daily_runs WHERE day=?',(day,)).fetchone()
+    dirty=db.execute('SELECT 1 FROM daily_dirty WHERE day=?',(day,)).fetchone()
+    if row and not dirty:
+        return False
+    if not row:
+        start=datetime.combine(date.fromisoformat(day),datetime.min.time(),BEIJING)
+        bounds=(int(start.timestamp()*1000),int((start+timedelta(days=1)).timestamp()*1000))
+        if not db.execute("""SELECT 1 FROM messages m JOIN catalog_v5 s ON s.path=m.path
+                WHERE m.occurred>=? AND m.occurred<? AND m.role!='metadata' LIMIT 1""",bounds).fetchone():
+            return False
+    if coverage is None:
+        try:
+            coverage=json.loads(row['coverage']) if row and row['coverage'] else {}
+        except (TypeError,json.JSONDecodeError):
+            coverage={}
+    from memory import project_root_finder, terms
+    build_day(db,day,now or datetime.now(BEIJING),coverage,current_partial(db),project_root_finder(),terms)
+    return True
+
+
+def run_due(db,root,refresh,infer,tokenize,now=None,hour=23,authority=None):
+    index_store.check_authority(db,authority)
     now=(now or datetime.now(BEIJING)).astimezone(BEIJING)
     today=now.date();yesterday=today-timedelta(days=1)
     last=db.execute('SELECT max(day) FROM daily_runs WHERE closed=1').fetchone()[0]
@@ -269,55 +295,112 @@ def run_due(db,root,refresh,infer,tokenize,now=None,hour=23):
     if now.hour>=hour:days.add(today.isoformat())
     coverage=refresh(db,root)
     days.update(r[0] for r in db.execute('SELECT day FROM daily_dirty'))
-    partial=bool(coverage.get('unreadable_files') or any('失败' in str(v) for v in coverage.values()))
+    partial=bool(coverage.get('unreadable_files') or coverage.get('partial_sources')
+                or any('失败' in str(v) for v in coverage.values() if not isinstance(v,(list,dict)))
+                or current_partial(db))
+    if partial:
+        # The index as a whole is incomplete: keep every stored day marked and let the next pass
+        # rebuild it. This is also what makes a later recovery clear the mark everywhere.
+        days.update(r[0] for r in db.execute('SELECT day FROM daily_runs'))
+    failed=[]
     for key in sorted(days):
-        if key<=today.isoformat():build_day(db,key,now,coverage,partial,infer,tokenize)
-    return dict(days=len(days),partial=partial)
+        if key>today.isoformat():continue
+        try:
+            index_store.check_authority(db,authority)
+            build_day(db,key,now,coverage,partial,infer,tokenize)
+        except Exception as exc:
+            if getattr(exc,'sqlite_errorcode',None)==sqlite3.SQLITE_INTERRUPT:raise
+            if isinstance(exc,index_store.ScopeChanged):raise
+            # Without this mark a later finished day would move the starting point past the failed one.
+            with db:
+                db.execute('INSERT OR IGNORE INTO daily_dirty VALUES(?)',(key,))
+                db.execute('UPDATE daily_runs SET partial=1 WHERE day=?',(key,))
+            failed.append(dict(day=key,error=f'{type(exc).__name__}: {exc}'[:200]))
+    return dict(days=len(days),partial=partial or bool(failed),failed=failed)
 
 
 def list_reports(db):
     days=[dict(r) for r in db.execute('SELECT day,built,closed,partial,projects,messages,vectors FROM daily_runs ORDER BY day DESC')]
+    partial=current_partial(db)
+    for day in days:
+        day['partial']=bool(day['partial'] or partial)
     row=db.execute("SELECT json_extract(payload,'$.undated') FROM summary_snapshot WHERE id=1").fetchone()
     undated=row[0] if row else None
-    return dict(days=days,undated=undated)
+    return dict(days=days,undated=undated,partial=partial or any(day['partial'] for day in days))
+
+
+def existing(db,items):
+    """The (session, reference) pairs of these items that are still in the index."""
+    pairs=json.dumps([*{(i['session'],i['reference']) for i in items}])
+    return {tuple(r) for r in db.execute("""SELECT s.sid,m.ref FROM json_each(?) p
+        CROSS JOIN sources s ON s.sid=json_extract(p.value,'$[0]')
+        CROSS JOIN messages m ON m.path=s.path AND m.ref=json_extract(p.value,'$[1]') WHERE m.role!='metadata'""",(pairs,))}
 
 
 def read_report(db,day):
-    r=db.execute('SELECT reports,coverage FROM daily_content JOIN daily_runs USING(day) WHERE day=?',(day,)).fetchone()
+    ensure_day(db,day)
+    r=db.execute('SELECT reports,coverage,partial FROM daily_content JOIN daily_runs USING(day) WHERE day=?',(day,)).fetchone()
     if not r:raise ValueError('该日期的日报尚未生成')
-    return dict(reports=json.loads(r[0]),coverage=json.loads(r[1]),top_terms=report_top_terms(db,day))
+    result=dict(reports=json.loads(r[0]),coverage=json.loads(r[1]),partial=bool(r[2]) or current_partial(db))
+    findings=[f for group in result['reports'] for f in group['findings']]
+    alive=existing(db,findings)
+    if len(alive)!=len({(f['session'],f['reference']) for f in findings}):
+        # The cache held a finding whose message has left the current catalog. Drop it and the
+        # project it described; counts are recomputed from the same live rows the index can read.
+        from memory import project_root_finder
+        infer=project_root_finder()
+        stats={}
+        for row in day_data(db,day):
+            key,title=group_for(row,infer)
+            item=stats.setdefault(title,dict(sources=set(),sessions=set(),messages=0))
+            item['sources'].add(row['framework']);item['sessions'].add(row['sid']);item['messages']+=1
+        kept=[]
+        for group in result['reports']:
+            stat=stats.get(group['project'])
+            if not stat:continue
+            live=[f for f in group['findings'] if (f['session'],f['reference']) in alive]
+            kept.append(dict(group,findings=live,sources=sorted(stat['sources']),
+                             sessions=len(stat['sessions']),messages=stat['messages']))
+        result['reports']=kept
+    try:result['top_terms']=report_top_terms(db,day)
+    except ValueError as exc:result.update(top_terms=[],top_terms_error=str(exc))
+    return result
 
 
 def vector_search(db,query,tokenize,day=None,groups=None,sort="relevance"):
     import numpy as np
-    from scipy.sparse import csr_matrix
-    from sklearn.preprocessing import normalize
     if not query.strip():return {'hits':[]}
+    if sort not in ('relevance','newest','oldest'):raise ValueError('无效的排序')
+    if day is not None:
+        ensure_day(db,day)
+    else:
+        for (dirty,) in db.execute('SELECT day FROM daily_dirty').fetchall():
+            ensure_day(db,dirty)
     expanded=" ".join(word for group in (groups or {}).values() for word in group)
-    q=features([query+" "+query+" "+expanded],tokenize)
-    q.data=1+np.log(q.data)
-    hits=[]
-    for r in db.execute('SELECT day,entries,matrix FROM daily_content WHERE length(matrix)>0 AND (? IS NULL OR day=?)',(day,day)):
+    wanted=tfidf.query_values(query+" "+query+" "+expanded,tokenize)
+    def best(hits):
+        def order(h):
+            when=h['time'] if sort=='oldest' else -h['time']
+            first,then=(-h['score'],when) if sort=='relevance' else (when,-h['score'])
+            return first,then,h['session'],h['reference'],h['offset']
+        return sorted(hits,key=order)[:10]
+    live=[]
+    for r in db.execute("""SELECT day,entries,matrix,day IN (SELECT day FROM daily_dirty) FROM daily_content
+            WHERE length(matrix)>0 AND (? IS NULL OR day=?)""",(day,day)):
+        scores=tfidf.scores(wanted,r[2])
+        ranking=np.argsort(-scores,kind='stable')[:np.count_nonzero(scores>=0.075)]
+        if not len(ranking):continue
         entries=json.loads(r[1])
-        with np.load(BytesIO(r[2]),allow_pickle=False) as z:
-            query_vec=normalize(q.multiply(z['idf']).tocsr())
-            x=csr_matrix((z['values'],z['indices'],z['indptr']),shape=(len(entries),len(z['idf'])))
-            scores=(x @ query_vec.T).toarray().ravel()
-            basis=z['basis']
-            if basis.size:
-                latent=(z['latent'] @ normalize(query_vec @ basis.T).T).ravel()
-                scores=.6*scores+.4*latent
-        seen=set()
-        for i in np.argsort(-scores):
-            if scores[i]<0.075:break
-            if sort=='relevance' and len(seen)>=10:break
-            e=entries[i];key=(e['session'],e['reference'])
-            if key in seen:continue
-            seen.add(key);hits.append(dict(e,day=r[0],score=round(float(scores[i]),4)))
-    if sort=='relevance':hits.sort(key=lambda h:-h['score'])
-    elif sort in ('newest','oldest'):hits.sort(key=lambda h:(h['time'] if sort=='oldest' else -h['time'],-h['score']))
-    else:raise ValueError('无效的排序')
-    return dict(hits=hits[:10])
+        # Only a day that changed since it was built can hold passages whose message is gone.
+        alive=existing(db,[entries[i] for i in ranking]) if r[3] else None
+        found={}
+        for i in ranking:
+            if sort=='relevance' and len(found)>=10:break
+            hit=dict(entries[i],day=r[0],score=round(float(scores[i]),4))
+            key=(hit['session'],hit['reference'])
+            if alive is None or key in alive:found.setdefault(key,hit)
+        live=best([*live,*found.values()])
+    return dict(hits=live[:10])
 
 
 def read_evidence(db,sid,reference):

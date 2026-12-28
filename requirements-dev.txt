@@ -1,0 +1,4 @@
+# Browser UI tests (test_ui_browser.py). Also needs Chrome/Chromium and a local
+# React UMD build, selected with ASM_CHROME and ASM_REACT_UMD. A non-standard
+# Playwright site-packages folder can be selected with ASM_PLAYWRIGHT.
+playwright>=1.40,<2
