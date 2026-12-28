@@ -30,12 +30,12 @@ class MiniLMIntegration(unittest.TestCase):
 
     def test_deployed_encoder_incremental_search_and_handoff(self):
         from importlib.util import find_spec
-        missing=[name for name in ('onnxruntime','tokenizers') if find_spec(name) is None]
+        missing=[name for name in ('onnxruntime','tokenizers') if not minilm.minilm_engine.available(name)]
         if missing:
             self.skipTest(f'未安装语义检索依赖 {", ".join(missing)}（find_spec 返回 None）')
         try:
-            __import__('onnxruntime')
-            __import__('tokenizers')
+            minilm.minilm_engine.probe('onnxruntime')
+            minilm.minilm_engine.probe('tokenizers')
         except Exception as exc:  # installed but a DLL or binary cannot load
             self.skipTest(f'语义检索依赖导入失败：{type(exc).__name__}: {exc}')
         folder=minilm.model_folder()

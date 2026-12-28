@@ -12,9 +12,9 @@ class FullSegments(unittest.TestCase):
     def test_long_message_and_historical_migration(self):
         from importlib.util import find_spec
         missing = []
-        if not find_spec('onnxruntime'):
+        if not minilm.minilm_engine.available('onnxruntime'):
             missing.append('未安装 onnxruntime')
-        if not find_spec('tokenizers'):
+        if not minilm.minilm_engine.available('tokenizers'):
             missing.append('未安装 tokenizers')
         model = minilm.model_folder()/'model_quantized.onnx'
         if not model.exists():

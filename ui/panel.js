@@ -126,10 +126,17 @@ function createSessionMemoryUI(options) {
     if (model.ready===true) return {visible:true,label:'语义检索已就绪',disabled:true}
     if (state==='downloading') return {visible:true,label:`正在下载 ${Math.min(99,Math.max(0,Number(install.percent)||0))}%`,disabled:true,busy:true}
     if (state==='starting') return {visible:true,label:'正在准备下载…',disabled:true,busy:true}
-    if (['installing','verifying'].includes(state))
-      return {visible:true,label:'正在安装推理组件…',disabled:true,busy:true}
+    if (['installing','verifying'].includes(state)) {
+      const elapsed=install.updatedAt?Math.max(0,Math.floor((Date.now()-install.updatedAt)/1000)):0
+      const step=state==='verifying'?(model.bundled?'正在验证语义模型':'正在检查推理组件'):install.message?.includes('运行环境')?'正在准备运行环境':'正在安装推理组件'
+      return {visible:true,label:step+(elapsed?' · '+elapsed+' 秒':'…'),disabled:true,busy:true,
+        note:state==='installing' && step==='正在安装推理组件'
+          ? (install.message?.split(' · ')[1] || '模型已下载')+'。3 分钟无下载进展会停止，最长 10 分钟。可以照常搜索。'
+          : '可以照常搜索'}
+    }
     const reason=state==='failed'?(install.message || model.reason || '下载失败，请重试。'):''
-    return {visible:true,label:reason?'重试下载':'下载语义模型 (135 MB)',disabled:false,reason}
+    const cached=model.missing?.length===0 && model.invalid?.length===0
+    return {visible:true,label:cached?(model.bundled?'重新验证模型':'重试安装'):reason?'重试下载':'下载语义模型 (135 MB)',disabled:false,reason}
   }
 
   // ---- index management -------------------------------------------------------------------------
@@ -157,7 +164,7 @@ function createSessionMemoryUI(options) {
     if (model.ready===false && installingModel(model))
       return {state:'building',text:options.modelDownload?'正在下载并安装语义模型（约 135 MB）':'正在自动下载并安装本地模型（约 135 MB） · 完成后自动建立语义索引'}
     if (model.ready===false && model.install?.state==='failed')
-      return {state:'unavailable',text:(options.modelDownload?'语义模型下载失败 · ':'自动安装本地模型失败 · ')+
+      return {state:'unavailable',text:(options.modelDownload?'语义模型未就绪 · ':'自动安装本地模型失败 · ')+
         (model.install.message || '可重试或运行 install-minilm.py').slice(0,120)}
     if (model.ready===false) return {state:'unavailable',text:'缺少本地模型 · 关键词检索可用，语义索引未建立'}
     if (!docs) return {state:'empty',text:'空库 · 还没有可索引的会话，新增内容后会自动建立'}
@@ -183,7 +190,7 @@ function createSessionMemoryUI(options) {
     if (s.paused) {vectorText='已暂停，不再编码';vectorState='paused'}
     else if (mode==='keyword') {vectorText='仅关键词模式，不建立语义向量';vectorState='keyword'}
     else if (model.ready===false && installingModel(model)) {vectorText=options.modelDownload?'语义模型下载/安装中':'本地模型自动下载/安装中，完成后自动建立语义向量';vectorState='building'}
-    else if (model.ready===false && model.install?.state==='failed') {vectorText=options.modelDownload?'语义模型下载失败，未建立向量':'本地模型自动安装失败，未建立语义向量';vectorState='unavailable'}
+    else if (model.ready===false && model.install?.state==='failed') {vectorText=options.modelDownload?'语义模型未就绪，未建立向量':'本地模型自动安装失败，未建立语义向量';vectorState='unavailable'}
     else if (model.ready===false) {vectorText='缺少模型，未建立（原因见下方）';vectorState='unavailable'}
     else if (!docs) {vectorText='无会话，等待新增内容';vectorState='empty'}
     else if (s.running?.phase==='vectors' || vectors.state==='building') {vectorText='正在建立 '+indexed+'/'+total+' 个会话 · '+segments+' 段';vectorState='building'}
@@ -214,10 +221,10 @@ function createSessionMemoryUI(options) {
     const totalBytes=Number(disk.total_bytes ?? disk.totalBytes ?? (indexBytes+modelBytes))||0
     const facts=vocabFacts(s.vocab)
     const installNote=installing ? (install.message || (options.modelDownload?'正在安装语义模型':'正在自动安装本地模型')) : install?.state==='failed'
-      ? ((options.modelDownload?'模型下载失败':'自动安装失败')+(install.message?' · '+install.message:'')) : ''
+      ? ((options.modelDownload?'模型未就绪':'自动安装失败')+(install.message?' · '+install.message:'')) : ''
     return {mode:s.model_mode || s.modelMode || 'auto',
       model:model.ready===true?'可用':installing?(options.modelDownload?'下载/安装中':'自动安装中')+(install.message?' · '+install.message:'')
-        :install?.state==='failed'?'不可用 · '+(options.modelDownload?'模型下载失败':'自动安装失败')+(install.message?' · '+install.message:'')
+        :install?.state==='failed'?'不可用 · '+(options.modelDownload?'模型未就绪':'自动安装失败')+(install.message?' · '+install.message:'')
         :('不可用'+(model.reason?' · '+model.reason:'')),
       modelNote:[model.folder && displayPath(model.folder),modules,model.ready===true?'文件校验与依赖就绪':'',installNote].filter(Boolean).join(' · '),
       disk:bytesLabel(totalBytes)+(disk.index_bytes!=null?'（索引 '+bytesLabel(indexBytes)+' · 模型 '+bytesLabel(modelBytes)+'）':''),
@@ -378,13 +385,13 @@ function createSessionMemoryUI(options) {
     function plan(delay) {
       clearTimeout(timer)
       if (!running) return
-      const index=get('index'),soon=index?.running || index?.pending?.length || get('updating') || outdated(get('found'),index)
-      timer=setTimeout(()=>visible()?check():plan(),delay || (get('indexError')?5000:soon?1500:30000))
+      const index=get('index'),soon=index?.running || (!index?.paused && index?.pending?.length) || get('updating') || outdated(get('found'),index)
+      timer=setTimeout(()=>visible()?check():plan(),delay || (get('indexError')?5000:get('updating')==='own' && !index?.running?.waiting?500:soon?1500:30000))
     }
     async function update(body={op:'manual_refresh'},begin,end) {
       if (get('updating')) {
         if (begin) say(begin)
-        try {await job(body)} catch {}
+        try {await job(body)} catch(error) {say('更新失败：'+error.message,true)}
         renew()
         return check()
       }
@@ -395,7 +402,7 @@ function createSessionMemoryUI(options) {
       try {
         const result=await answer
         if (result.busy) {set('updating','joined');say('已有一次更新在进行，完成后会自动显示新结果。')}
-        else say(end?end(result):result.minilm?.error && !/^未(?:部署|找到)本地模型/.test(result.minilm.error)?'会话已更新，语义索引待更新：'+result.minilm.error:result.partial?'会话已更新，部分来源没有读到。':'会话已是最新。')
+        else if (!get('notice')?.alert) say(end?end(result):result.minilm?.error && !/^未(?:部署|找到)本地模型/.test(result.minilm.error)?'会话已更新，语义索引待更新：'+result.minilm.error:result.partial?'会话已更新，部分来源没有读到。':'会话已是最新。')
       } catch(error) {
         // The connection may break while the host keeps working. Only the index knows.
         await check()
@@ -719,6 +726,42 @@ function createSessionMemoryUI(options) {
     if (typeof result?.text!=='string') throw new Error('未能检查敏感内容，请重试。')
     return result.text
   }
+  async function put(app,text) {
+    text=await safeExport(app,text)
+    if (!options.insertDraft) return {ok:false,message:'当前窗口没有聊天输入框。'}
+    try {return await options.insertDraft(text)}
+    catch {return {ok:false,message:'当前窗口无法写入聊天草稿。'}}
+  }
+  async function briefPrompt(app,items) {
+    if (!items.length || items.length>5) throw new Error('一次可总结 1 至 5 个会话，请调整选择。')
+    // Redact full titles before clipping. A title cannot add its own session field.
+    const lines=items.map(item=>String(item.title || '未命名会话').replace(/\s+/gu,' ').trim())
+    const safe=(await safeExport(app,lines.join('\n'))).split('\n')
+    const targets=items.map(({session},i)=>{
+      if (!session || /[\r\n（）()《》]/u.test(session)) throw new Error('会话编号异常，请重新选择。')
+      const title=clean(safe[i]).replace(/[《》]/g,' ').replace(/session\s*=/ig,'编号为')
+      return '《'+Array.from(title || '未命名会话').slice(0,80).join('')+'》（session='+session+'）'
+    })
+    return '用「会话小结」技能（session-brief）总结'+(items.length===1?'这个会话':'以下会话')+'：'+targets.join('、')+'。'
+  }
+  function Brief({items}) {
+    const app=useApp(),[copy,copied,forget]=useCopy(),[status,set]=React.useState(NONE)
+    const tooMany=items.length>5
+    async function request() {
+      forget();set({busy:true})
+      try {
+        const text=await briefPrompt(app,items)
+        const result=await put(app,text)
+        if (result?.ok===false) {
+          set({error:result.message?.split('。')[0] || '没有放入聊天输入框'})
+          await copy(text,'已复制总结请求，请粘贴到聊天框，检查后发送。')
+        } else set({message:result?.message || '已放入聊天输入框，检查后再发送。'})
+      } catch (error) {set({error:error.message || '无法准备总结请求，请重试。'})}
+    }
+    return h(F,null,button('让 AI 总结',request,{'data-key':'brief',disabled:tooMany || !!status.busy}),
+      tooMany && h('small',{role:'status'},'每次最多总结 5 个会话，请先移除多选的会话。'),
+      status.error && h('small',{role:'alert'},status.error),status.message && h('small',{role:'status'},status.message),copied)
+  }
   function useCopy() {
     const app=useApp(),[state,setState]=React.useState(NONE)
     async function copy(text,done) {
@@ -755,6 +798,22 @@ function createSessionMemoryUI(options) {
       await app.job({op:'index_manage',action:'set_index_days',days:0})
       await app.update(undefined,'正在读取更早的会话。')
     } catch(error) {app.say('收录更早的会话失败：'+error.message,true)}
+  }
+  function PauseNotice() {
+    const app=useApp(),[index]=useKept('index',null),[busy,setBusy]=React.useState(false),[error,setError]=React.useState('')
+    if (!index?.paused) return null
+    async function resume() {
+      setBusy(true);setError('')
+      try {
+        await app.job({op:'index_manage',action:'resume'})
+        app.renew();app.check()
+        await app.update(undefined,'已恢复自动更新，正在读取新会话。')
+      } catch(e) {setError('恢复失败：'+e.message)}
+      finally {setBusy(false)}
+    }
+    return h('div',{className:'note caution',role:'status','data-key':'pause-notice'},
+      '自动更新已暂停，新会话不会自动进来。 ',button('恢复',resume,{disabled:busy,'data-key':'resume-here'}),
+      error && h('p',{role:'alert'},error))
   }
   function IndexStatus() {
     const app=useApp(),names=useNames(),[index]=useKept('index',null),[problem]=useKept('indexError','')
@@ -810,8 +869,8 @@ function createSessionMemoryUI(options) {
       button(error?'重试下载':model.label,download,{className:'model-download',disabled:busy || model.disabled,
         title:error || model.reason || model.label,'aria-label':error?'重试下载':model.label}),
       (error || model.reason) && h('small',{className:'range-error',role:'alert'},error || model.reason),
-      model.busy && h('small',{className:'muted'},'下载期间可以照常搜索'),
-      !inline && !model.busy && h('small',{className:'muted'},'装好后，换个说法也能搜到'))
+      model.busy && h('small',{className:'muted',role:'status'},model.note || '下载期间可以照常搜索'),
+      !inline && !model.busy && h('small',{className:'muted'},status.model?.bundled?'已内置推理组件，只需下载模型。':'装好后，换个说法也能搜到'))
   }
   function Coverage() {
     const app=useApp(),names=useNames(),[index]=useKept('index',null),[problem]=useKept('indexError','')
@@ -851,8 +910,8 @@ function createSessionMemoryUI(options) {
       } catch(error) {say({text:'操作没有完成：'+error.message,alert:true})}
       finally {setBusy('')}
     }
-    const resume=()=>run('resume',{},'已继续，正在后台补建。',()=>app.update(undefined,'已继续，正在读取并补建索引。'))
-    const pause=()=>run('pause',{},'已暂停后台索引；关键词检索仍可使用。')
+    const resume=()=>run('resume',{},'已恢复自动更新。',()=>app.update(undefined,'正在读取新会话并补建索引。'))
+    const pause=()=>run('pause',{},'已暂停自动更新，仍可搜索已收录的会话。')
     const mode=next=>next==='keyword'
       ? run('set_model_mode',{mode:'keyword'},'已改用仅关键词检索，不再建立语义向量。')
       : run('set_model_mode',{mode:'auto'},'已恢复自动语义索引。',()=>app.update(undefined,'已恢复自动语义索引，正在后台补建。'))
@@ -876,8 +935,9 @@ function createSessionMemoryUI(options) {
           options.modelDownload
             ? '模型缺失或损坏不影响关键词检索。玻尔版不会自动下载；可在上面的「语义模型」下载，失败后可重试。'
             : '模型缺失或损坏不影响关键词检索。DSH 桌面版首次加载后会自动下载公开的 MiniLM 模型并安装 CPU 推理依赖（约 135 MB，不上传会话）；设置 AGENT_MEMORY_AUTO_MODEL=0 可关闭。'),
+        h('p',{className:'muted'},'暂停后，新会话不会自动进来；手动刷新和勾选来源仍然有效。'),
         h('div',{className:'row manage-actions'},
-          act(paused?'继续':'暂停',()=>paused?resume():pause(),{'data-key':'manage:'+(paused?'resume':'pause'),'aria-pressed':paused}),
+          act(paused?'恢复自动更新':'暂停自动更新',()=>paused?resume():pause(),{'data-key':'manage:'+(paused?'resume':'pause'),'aria-pressed':paused}),
           act(h(F,null,busy?h('i',{className:'spinner','aria-hidden':true}):null,'重试 / 增量检查'),()=>app.update(undefined,'正在增量检查并补建索引。'),{'data-key':'manage:retry'}),
           act(keyword?'恢复自动向量':'仅用关键词',()=>mode(keyword?'auto':'keyword'),{'data-key':'manage:mode','aria-pressed':keyword}),
           act('重建向量',()=>setConfirming('vectors'),{'data-key':'manage:rebuild-vectors'}),
@@ -1073,7 +1133,7 @@ function createSessionMemoryUI(options) {
         button('接着聊',continueChat,{className:'primary small','data-key':'go:'+c.session}),
         button('看原话',read,{'data-key':'read:'+c.session}),
         button('更多',()=>showMore(!more),{'aria-expanded':more,'data-key':'more:'+c.session})),
-      more && h('div',{className:'result-actions more-actions'},moreActions),
+      more && h('div',{className:'result-actions more-actions'},h(Brief,{items:[about]}),moreActions),
       segments && h(Segments,{id:'row:segments:'+id,framework:c.source || c.framework,query,...about}),
       !recent && places && h(HitPositions,{id:'row:places:'+id,query,...about}))
   }
@@ -1293,12 +1353,14 @@ function createSessionMemoryUI(options) {
     // A page of its own number, or the page that contains the message the reader came from.
     const [page,setPage]=useKept(id+':page',reference?null:0),[toolPage,setToolPage]=useKept(id+':tools',0),[raw,setRaw]=useKept(id+':raw',false),[wide,widen]=useKept(id+':wide',-1)
     const state=useRemote({op:'transcript',session,...(page===null?{reference}:{offset:page})},true),tools=useRemote({op:'operations',session,offset:toolPage},true)
-    const data=state.data,offset=page ?? data?.offset ?? 0,top=usePageTop(page,state.pending)
+    // useRemote retains the visible page until the next one arrives. Keep its numbering and footer.
+    const data=state.data,offset=data?.offset ?? page ?? 0,top=usePageTop(page,state.pending)
     React.useLayoutEffect(()=>app.reveal(target.current,.3),[data])
     return h(F,null,h(Crumb,{label:'会话原文'}),ready(state,()=>h(F,null,
       h('header',null,h('h1',null,level.field==='title'?marked(data.title,level):data.title || '未命名会话'),
         h('small',null,(names[data.framework] || data.framework)+' · ',level.field==='cwd'?marked(data.cwd,level):displayPath(data.cwd) || '无工作目录'),
-        h('label',{className:'row'},h(PickSession,{item:{session,title:data.title,framework:data.framework,project:data.cwd}}),h('small',null,'选入比较或交接'))),
+        h('label',{className:'row'},h(PickSession,{item:{session,title:data.title,framework:data.framework,project:data.cwd}}),h('small',null,'选入比较或交接')),
+        h(Brief,{items:[{session,title:data.title}]})),
       level.field && h('p',{className:'note'},'这次命中的是'+(level.field==='title'?'会话标题':'工作目录')+'，正文里没有对应的消息。'),
       page===null && !data.turns.some(t=>t.reference===reference) && h('p',{className:'note caution'},'那条消息已不在这个会话里，从头显示。'),
       tools.data?.total>0 && h(Fold,{id:id+':operations',summary:'工具操作（'+tools.data.total+' 条）'},
@@ -1415,24 +1477,23 @@ function createSessionMemoryUI(options) {
           button(label,()=>setMade(key?{...made,[item.id]:{...kept,choice:key}}:without(made,item.id)),{key,'aria-pressed':choice===key})),
           h('small',{role:'status'},verdicts[section].find(([key])=>key===choice)[2])))
     })
-    async function put(text,direct=false) {
+    async function insertText(text,direct=false) {
       forget();place({busy:true})
       try {
-        text=await safeExport(app,text)
-        if (direct) text=await safeExport(app,'请用会话汇总找到我之前的会话「'+text.slice(0,60)+'」（session='+sessions[0]+'），读完后接着往下做。')
-        const result=await options.insertDraft(text)
+        if (direct) text='请用会话汇总找到我之前的会话「'+(await safeExport(app,text)).slice(0,60)+'」（session='+sessions[0]+'），读完后接着往下做。'
+        const result=await put(app,text)
         place({text:result?.message || '已放入聊天输入框。',alert:result?.ok===false})
       }
       catch(error) {place({text:'没有放入聊天输入框：'+error.message,alert:true})}
     }
-    const insert=()=>put(draft.markdown)
+    const insert=()=>insertText(draft.markdown)
     // Rejecting the only item empties the draft. The choice must stay visible, otherwise it could not be taken back.
     const nothing=draft?.status==='empty' && made===NONE && off===NONE
     const usable=!!draft?.markdown && !state.pending && !state.error,undecided=draft?.sections?.conflicts?.length || 0
     const directTitle=clean(draft?.sources?.find(s=>s.session===sessions[0])?.title || level.title || sessions[0] || '')
     // The number after the title tells chats of one name apart.
     const direct=options.insertDraft && sessions.length===1 &&
-      (()=>put(directTitle,true))
+      (()=>insertText(directTitle,true))
     const answer=placed.text && h('p',{role:placed.alert?'alert':'status'},placed.text)
     // What a lost reference was, as far as the selection still knows it. Without a reference the whole session is gone.
     const stale=draft?.stale || LIST,lost=s=>{
@@ -1442,7 +1503,11 @@ function createSessionMemoryUI(options) {
     }
     return h(F,null,h('section',null,h(Crumb,{label:'接着聊'}),h('h2',null,'接着聊'),
       h('p',{className:'muted'},'从 '+sessions.length+' 个会话的原话里整理出要求和结论，每条都附出处。勾掉不需要的，再放进聊天输入框。'),
-      direct && !nothing && h('p',{className:'muted'},'不想整理？',link('让 AI 直接读这个会话',direct,{'data-key':'read-direct'})),
+      sessions.length>0 && h('div',{className:'row'},
+        direct && !nothing && link('让 AI 直接读这个会话',direct,{'data-key':'read-direct'}),
+        h(Brief,{key:JSON.stringify(sessions),items:sessions.map(session=>({session,
+          title:draft?.sources?.find(s=>s.session===session)?.title || basket.sessions.find(s=>s.session===session)?.title ||
+            basket.passages.find(p=>p.session===session)?.title || (sessions.length===1?level.title:'')}))})),
       h('form',{className:'row',onSubmit:e=>{e.preventDefault();setTopic(typed.trim())}},
         h('input',{type:'search',value:typed,onChange:e=>type(e.target.value),placeholder:'主题，留空则包含全部要求','aria-label':'草稿主题'}),
         h('button',{type:'submit',disabled:typed.trim()===topic},'按主题更新'),
@@ -1548,11 +1613,17 @@ function createSessionMemoryUI(options) {
 
   // ---- sources and projects ---------------------------------------------------------------------
 
-  const stateNames={ok:['已读取','chosen'],partial:['部分读到','caution'],failed:['没有读到','caution'],absent:['本机未发现','category'],disabled:['已关闭','category'],never:['还没有读取','category']}
+  const stateNames={ok:['已读取','chosen'],partial:['部分读到','caution'],failed:['没有读到','caution'],absent:['未找到会话','category'],disabled:['已关闭','category'],never:['还没有读取','category']}
   const StateBadge=({state})=>h('span',{className:'badge '+(stateNames[state] || stateNames.never)[1]},(stateNames[state] || stateNames.never)[0])
   const sourceFacts=s=>[s.documents>0 && s.documents+' 份会话',s.last_success?'上次读到 '+listStamp(s.last_success):'',s.note].filter(Boolean).join(' · ')
   function Sources() {
     const app=useApp(),state=useRemote({op:'sources'}),[wanted,want]=React.useState(null),[asked,ask]=useKept('sources:ask',''),[filters]=useKept('filters',NO_FILTERS)
+    const [index]=useKept('index',null),[notice]=useKept('notice',null),[reading,setReading]=useKept('sources:reading',NONE)
+    async function read(s) {
+      setReading(old=>({...old,[s.source]:true}))
+      try {await app.update(undefined,'正在读取 '+s.label+' 的会话。')}
+      finally {setReading(old=>({...old,[s.source]:false}))}
+    }
     // A switch shows the wanted position at once and keeps it until the new list has arrived.
     React.useEffect(()=>want(null),[state.data,state.error])
     async function change(body,done) {
@@ -1568,22 +1639,38 @@ function createSessionMemoryUI(options) {
       app.check()
     }
     const toggle=(s,enabled)=>change({op:'set_source',source:s.source,enabled},()=>{
-      if (enabled) app.update(undefined,'已开启'+s.label+'，正在读取。')
+      if (enabled) read(s)
       else app.say('已关闭'+s.label+'。只移除了索引里的内容，原文件没有改动。')
     })
     const forget=f=>change({op:'unregister_archive',folder:f.folder},result=>{ask('');app.say('已取消关联，移除了 '+(result.removed ?? 0)+' 份文档的索引，磁盘上的文件没有改动。')})
-    const row=s=>h('label',{key:s.source,className:'source-row'},h('input',{type:'checkbox',role:'switch',checked:wanted?.source===s.source?wanted.enabled:!!s.enabled,disabled:!!wanted,onChange:()=>toggle(s,!s.enabled),'aria-label':'读取 '+s.label}),
-      h('strong',null,s.label),h(StateBadge,{state:s.enabled?s.state:'disabled'}),sourceFacts(s) && h('small',null,sourceFacts(s)))
+    function row(s) {
+      const enabled=wanted?.source===s.source?wanted.enabled:!!s.enabled
+      const progress=index?.running?.source===s.source?index.running:null
+      const busy=enabled && (progress || reading[s.source] || wanted?.source===s.source)
+      const state=enabled?s.state:'disabled',count=progress?.total>0?' '+(progress.done || 0)+'/'+progress.total:''
+      return h('div',{key:s.source,className:'source-row'},
+        h('input',{type:'checkbox',role:'switch',checked:enabled,disabled:!!wanted,onChange:()=>toggle(s,!enabled),'aria-label':'读取 '+s.label,id:'asm-read-'+s.source}),
+        h('label',{htmlFor:'asm-read-'+s.source},h('strong',null,s.label)),
+        busy?h('span',{role:'status',className:'badge'},'正在读取'+count):
+          state==='ok' && s.documents>0?h('span',{role:'status',className:'badge chosen'},'已读取 · '+s.documents+' 个会话'):h(StateBadge,{state}),
+        !busy && enabled && s.note && h('small',null,s.note),
+        !busy && state==='never' && h('div',{className:'row'},link('现在读取',()=>read(s))))
+    }
     return ready(state,data=>{
       // A client that only exists through its registered folders is managed in the folder rows below.
-      const sources=data.sources.filter(s=>!(s.source.startsWith('local-') && data.folders?.some(f=>f.source===s.source)))
-      const quiet=s=>!app.project && !(s.documents>0) && (!s.enabled || ['absent','never'].includes(s.state)),rest=sources.filter(quiet)
-      return h(F,null,app.project && h(F,null,h('p',{className:'note'},'默认只读取玻尔会话，其他来源需要你开启。'),
+      const unavailable=data.sources.filter(s=>s.supported===false)
+      const sources=data.sources.filter(s=>s.supported!==false && !(s.source.startsWith('local-') && data.folders?.some(f=>f.source===s.source)))
+      const quiet=s=>!app.project && !(s.documents>0) && !s.enabled,rest=sources.filter(quiet)
+      return h(F,null,notice?.alert && h('p',{className:'note caution',role:'alert'},notice.text),
+        app.project && h(F,null,h('p',{className:'note'},'默认只读取玻尔会话，其他来源需要你开启。'),
           app.here && h('div',{className:'row',role:'group','aria-label':'项目范围'},h('span',null,'项目范围'),
             button('当前项目',()=>app.filter({groups:[app.here]}),{'aria-pressed':filters.groups.length===1 && !!filters.groups[0].here,title:displayPath(app.project.cwd)}),
             button('全部项目',()=>app.filter({groups:LIST}),{'aria-pressed':!filters.groups.length}))),
         sources.filter(s=>!quiet(s)).map(row),
         rest.length>0 && h(Fold,{id:'sources:rest',summary:'没有内容的来源（'+rest.length+'）'},rest.map(row)),
+        unavailable.length>0 && h(Fold,{id:'sources:unsupported',summary:'装了，但暂时读不了（'+unavailable.length+'）'},
+          h('p',null,'可把聊天导出成 Markdown，在下方点「添加其他客户端的 Markdown 导出目录」，填写对应的客户端名称并关联目录。'),
+          unavailable.map(s=>h('p',{key:s.source},h('strong',null,s.label),' · '+s.note))),
         data.folders?.map(f=>h('div',{key:f.folder,className:'source-row'},h('span',{'aria-hidden':true},'▤'),
           h('span',{style:{minWidth:0}},h('strong',null,f.label),h('small',{className:'path',title:f.folder},displayPath(f.folder))),h(StateBadge,{state:f.state}),
           sourceFacts(f) && h('small',null,sourceFacts(f)),
@@ -1693,6 +1780,7 @@ function createSessionMemoryUI(options) {
     return h('div',{className:'column'},h('header',{className:'appbar'},h('h1',null,'会话汇总'),
         button('设置',()=>setSettingsOpen(!settingsOpen),{'data-key':'settings','aria-expanded':settingsOpen})),
       h('nav',{className:'tabs','aria-label':'汇总视图'},[['find','找会话'],['daily','每日汇总'],['sessions','项目'],['compare','比较']].map(([key,label])=>button(label,()=>app.go(key),{key,'aria-pressed':view===key}))),
+      (view==='find' || view==='sessions') && h(PauseNotice),
       settingsOpen && h(Settings,{status:modelStatus}),
       h('p',{className:'sr',role:'status'},spoken),
       h(F,{key:place},h(Place,{id:place}),Level?h(Level,{level,projects}):view==='sessions'?h(Catalog,{overview}):
@@ -1725,6 +1813,6 @@ function createSessionMemoryUI(options) {
     return h('span', { 'aria-hidden': true, style: { fontSize: 17 } }, '▤')
   }
   return {Panel,Icon,helpers:{codeUnits,splitAt,clean,highlightParts,beijingDay,timeRange,scopeOf,filterChips,projectOf,projectGroups,indexLine,
-    rangeBarState,rangeName,modelButtonState,outdated,
+    rangeBarState,rangeName,modelButtonState,outdated,briefPrompt,
     bytesLabel,vocabFacts,manageState,manageRows,manageDetails,createLane,inOrder,passagesMarkdown,withKept,createMemory,createApp}}
 }

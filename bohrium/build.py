@@ -13,7 +13,7 @@ NAME = 'scix-agent-session-memory'
 STAMP = (2026, 1, 1, 0, 0, 0)
 
 PYTHON = ('archives.py', 'comparison.py', 'evidence.py', 'extra_sources.py', 'fetch_minilm.py', 'handoff.py',
-          'index_admin.py', 'index_store.py', 'install-minilm.py', 'lexicon.py', 'memory.py', 'minilm.py', 'native_sources.py', 'nightly.py',
+          'index_admin.py', 'index_store.py', 'install-minilm.py', 'minilm_engine.py', 'ort_minilm.py', 'lexicon.py', 'memory.py', 'minilm.py', 'native_sources.py', 'nightly.py',
           'personal_vocab.py',
           'origins.py', 'redact.py', 'session_search.py', 'settings.py', 'statements.py', 'tfidf.py')
 JS = ('host-core.js', 'log-format.js', 'model-auto.js', 'model-wake.js', 'tool-render.js', 'search-worker.js', 'night-schedule.js', 'headless.js')
@@ -47,6 +47,8 @@ def manifest():
 
 def check_client():
     sys.path.insert(0, str(ROOT / 'scripts'))
+    from vendor_minilm import verify
+    verify()
     from build_client import build
     expected = build('bohrium/shell.js', '\n')
     actual = (ROOT / 'bohrium' / 'client.js').read_bytes() if (ROOT / 'bohrium' / 'client.js').is_file() else b''
@@ -59,6 +61,8 @@ def entries():
     files = {f:ROOT / f for f in (*PYTHON, *JS, *SHARED)}
     files.update({f'bohrium/{f}':HERE / f for f in BOHRIUM})
     files['cordis.patch.yml'] = HERE / 'cordis.patch.yml'
+    skill = 'skills/session-brief/SKILL.md'
+    files[skill] = ROOT / skill
     files.update({path.relative_to(ROOT).as_posix():path for path in (ROOT / 'vendor').rglob('*') if path.is_file()})
     result = {}
     for name, path in sorted(files.items()):

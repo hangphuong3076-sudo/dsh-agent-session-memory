@@ -443,13 +443,58 @@ class FiltersAndPositions(Browser):
         box, root = page.locator('.turn.focus').bounding_box(), page.locator('.asm').bounding_box()
         self.assertTrue(root['y']+90 < box['y'] < root['y']+root['height']-40)
         self.assertEqual([a.get('offset') for a in self.asked('transcript')], [None])
+        # While the next transcript is being fetched the old rows must keep their own numbers.
+        release=threading.Event()
+        self.addCleanup(release.set)
+        self.fixture.gates['transcript']=lambda args: release.wait(5)
         page.get_by_role('button', name='下一页').last.click()
+        self.wait_for_call(page,'transcript',2)
+        try:
+            self.assertRegex(page.locator('.turn-label').first.inner_text(),r'^21 · ')
+            self.assertIn('第 2 页',page.locator('footer').last.inner_text())
+        finally:
+            release.set()
         page.locator('.turn-label').filter(has_text=re.compile(r'^41 · ')).wait_for()
         self.assertGreater(page.locator('.turn').first.bounding_box()['y'], root['y']+60)
         self.shot(page, 'reader')
 
 
 class Selection(Browser):
+    def test_brief_card_reader_basket_and_clipboard_fallback(self):
+        fake='sk-test-1234567890abcdefABCDEF123456'
+        self.fixture.add('codex:alpha',preview.MINE,'小结甲 '+fake,[('user','小结入口测试一')],0)
+        self.fixture.add('codex:beta',preview.MINE,'小结乙',[('user','小结入口测试二')],0)
+        self.fixture.changed()
+        page=self.page(462,host='rail')
+        self.search(page,'小结入口测试')
+        alpha=page.locator('.result-card',has_text='小结甲').first
+        alpha.get_by_role('button',name='更多').click()
+        alpha.get_by_role('button',name='让 AI 总结').click()
+        page.wait_for_function('preview.drafts.length === 1')
+        alpha.locator('[data-key^="title:"]').first.click()
+        page.get_by_role('button',name='让 AI 总结').click()
+        page.wait_for_function('preview.drafts.length === 2')
+        page.get_by_role('button',name='← 返回').click()
+        for title in ('小结甲','小结乙'):
+            page.locator('.result-card',has_text=title).first.get_by_role('checkbox').first.check()
+        page.locator('[data-key="draft:basket"]').click()
+        page.get_by_role('button',name='让 AI 总结').click()
+        page.wait_for_function('preview.drafts.length === 3')
+        prompts=page.evaluate('preview.drafts.map(d=>d.prompt)')
+        for i,prompt in enumerate(prompts):
+            self.assertIn('session-brief',prompt)
+            self.assertIn('session=codex:alpha',prompt)
+            self.assertNotIn(fake,prompt)
+            self.assertIn('‹已脱敏›',prompt)
+            self.assertEqual('session=codex:beta' in prompt,i==2)
+        other=self.page(462,host='rail',draft='0')
+        self.search(other,'小结入口测试')
+        card=other.locator('.result-card',has_text='小结甲').first
+        card.get_by_role('button',name='更多').click()
+        card.get_by_role('button',name='让 AI 总结').click()
+        card.get_by_text('已复制总结请求',exact=False).wait_for()
+        self.assertEqual(self.clipboard(other),prompts[0])
+
     def test_secret_original_stays_visible_but_clipboard_and_direct_prompt_are_masked(self):
         fake = 'sk-test-1234567890abcdefABCDEF123456'
         self.fixture.add('codex:private', preview.MINE, '试验用 ' + fake,
@@ -778,6 +823,36 @@ class CompareSourcesDaily(Browser):
         page.get_by_role('button', name='接着聊').first.click()
         page.locator('.preview').wait_for()
         self.assertEqual({k: self.asked('handoff')[-1][k] for k in ('sessions', 'query')}, dict(sessions=['kimi:old', 'codex:new'], query=QUESTION))
+
+    def test_paused_rail_can_read_without_reenabling_automatic_work(self):
+        self.fixture.paused = True
+        index = self.fixture.index
+        self.fixture.index = lambda *a, **kw: dict(index(*a, **kw), paused=self.fixture.paused)
+        self.fixture.sources['codex'].update(enabled=False)
+        self.fixture.sources['trae'] = dict(source='trae', label='Trae CN', enabled=False, supported=False,
+                                              state='unsupported', note='未接入其会话数据库', last_success=None)
+        page = self.page(320, host='rail')
+        page.locator('[data-key="pause-notice"]').wait_for()
+        page.locator('.tabs').get_by_role('button', name='项目').click()
+        page.get_by_text('装了，但暂时读不了（1）').click()
+        # The native details toggle fires asynchronously; assert against the rendered expansion.
+        page.get_by_text('未接入其会话数据库').first.wait_for(timeout=3000)
+        self.assertIn('未接入其会话数据库', page.locator('.asm').inner_text())
+        self.assertEqual(page.get_by_role('switch', name='读取 Trae CN').count(),0)
+        row = page.locator('.source-row', has_text='Codex')
+        start = time.monotonic()
+        row.get_by_role('switch').check()
+        row.get_by_text(re.compile('正在读取 [0-9]+/12')).wait_for()
+        row.get_by_text(re.compile('已读取 · [1-9][0-9]* 个会话')).wait_for()
+        self.assertLess(time.monotonic()-start,10)
+        self.assertTrue(self.fixture.paused)
+        self.shot(page,'manual-sources')
+        page.locator('[data-key="resume-here"]').click()
+        page.locator('[data-key="pause-notice"]').wait_for(state='detached')
+        self.assertFalse(self.fixture.paused)
+        # Let the post-resume refresh finish before closing Playwright's route callbacks.
+        page.wait_for_load_state('networkidle',timeout=5000)
+        self.assertTrue(row.get_by_role('switch').is_checked())
 
     def test_folder_is_indexed_without_a_manual_refresh(self):
         self.fixture.sources['codex'].update(state='failed', note='目录没有读取权限')
@@ -1287,6 +1362,25 @@ class IndexManagement(Browser):
             self.assertEqual(bar.evaluate('e=>e.scrollWidth<=e.clientWidth'), True)
             self.assertEqual(model.evaluate('e=>e.scrollWidth<=e.clientWidth'), True)
             self.shot(page, f'{width}-range-model')
+
+    def test_install_phase_and_failure_reuse_the_model(self):
+        self.fixture.model_ready=False
+        old=self.fixture.manage_status
+        def cached():
+            value=old()
+            value['model'].update(missing=[],invalid=[])
+            return value
+        self.fixture.manage_status=cached
+        self.fixture.model_install=dict(state='installing',updatedAt=int(time.time()*1000)-4000,message='正在安装推理组件')
+        page=self.page(360,host='rail')
+        page.get_by_text('模型已下载。3 分钟无下载进展会停止，最长 10 分钟。可以照常搜索。').first.wait_for()
+        self.assertLessEqual(page.locator('.asm').evaluate('e=>e.scrollWidth-e.clientWidth'),0)
+        self.shot(page,'components-time')
+        self.fixture.model_install=dict(state='failed',message='推理组件安装超时，已校验的文件会保留。')
+        self.fixture.changed()
+        page.get_by_role('button',name='重试安装').first.wait_for(timeout=6000)
+        self.shot(page,'components-retry')
+        self.assertIn('安装超时',page.locator('.asm').inner_text())
 
     def test_model_download_progress_note_replaces_sticky_success_message(self):
         self.fixture.model_ready = False

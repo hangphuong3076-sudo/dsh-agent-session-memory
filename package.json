@@ -1,6 +1,6 @@
 {
   "name": "dsh-agent-session-memory",
-  "version": "0.15.0",
+  "version": "0.17.0",
   "bin": {
     "asm": "./headless.js"
   },
@@ -50,9 +50,12 @@
     "DICTIONARY-LICENSE.txt",
     "search-worker.js",
     "minilm.py",
+    "minilm_engine.py",
+    "ort_minilm.py",
     "fetch_minilm.py",
     "install-minilm.ps1",
     "install-minilm.py",
+    "skills",
     "vendor"
   ],
   "dsh": {

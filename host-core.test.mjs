@@ -623,7 +623,7 @@ test('loading, unloading and loading again leaves one route, six tools and no pr
   const create = options => createMemoryHost({ ...options, ...settings })
   for (let i = 0; i < 2; i++) {
     const unload = await place.load(create)
-    assert.deepEqual([place.routes.size, place.tools.size], [1, 6])
+    assert.deepEqual([place.routes.size, place.tools.size], [1, 7])
     assert.equal((await place.get(''))[1].op, 'overview')
     const refresh = place.post({ op:'manual_refresh' })
     await unload()
@@ -674,6 +674,9 @@ test('tool calls carry the chat, the application and their order of arrival', as
   assert.equal((await run('memory_continue_session', { number:1 })).project_directory_available, true)
   const [content] = place.tools.get('memory_daily_evidence').output.render({}, evidence)
   assert.ok(content.type === 'text' && content.text.includes('🙂甲') && !content.text.startsWith('{'))
+  await run('memory_read_session',{session:'codex:s',page:3,who:'user',chat:'other',outbound:false})
+  const {seq:serial,...read}=sent().find(args=>args.op==='read_session')
+  assert.deepEqual(read,{host:'dsh',outbound:true,session:'codex:s',page:3,who:'user',op:'read_session',chat:'窗口'})
   const slow = run('memory_read_quote', { reference:'r' })
   await until(() => sent().some(args => args.op === 'quote'))
   user.abort()
@@ -809,6 +812,30 @@ test('invalidate stops the old scope queries and index run, and the new scope st
 })
 
 // ---- Cold searches start the first scan themselves ----
+
+test('paused cold and warm searches never open a scan worker even after another window pauses', async t => {
+  const old = Date.now()-120000
+  const {host,asked,starts} = lab(t,{fresh:true, plan:{
+    status:{result:{index:{last_success:old, paused:false}}},
+    search:{result:{status:'choose',candidates:[{session:'a'}],index:{last_success:old,paused:true}}},
+    recent:{result:{status:'not_built',sessions:[],index:{paused:true}}},
+  }})
+  await host.call({op:'status'})
+  await host.call({op:'search',chat:'test',query:'示例'})
+  await host.call({op:'recent'})
+  assert.deepEqual(asked(), ['status','search','recent'])
+  assert.equal(starts(),1)
+})
+
+test('paused nightly cannot swallow a manual refresh or trigger a vector worker', async t => {
+  const {host,asked} = lab(t,{plan:{
+    nightly:{delay:60,result:{paused:true}},
+    manual_refresh:{result:{auto_paused:true,days:1}},
+  }})
+  const [,manual]=await Promise.all([host.sync('nightly'),host.sync('manual')])
+  assert.equal(manual.days,1)
+  assert.deepEqual(asked(),['nightly','manual_refresh'])
+})
 
 test('a cold search starts the first scan by itself and answers from the new index', async t => {
   const { host, asked } = lab(t, { plan:{

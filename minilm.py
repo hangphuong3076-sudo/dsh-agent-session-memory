@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import threading
 
+import minilm_engine
 from fetch_minilm import FILES, checksum
 
 WIDTH = 384
@@ -52,9 +53,10 @@ def install_hint():
 
 @lru_cache(maxsize=1)
 def load_encoder(folder):
-    import onnxruntime as ort
-    from tokenizers import Tokenizer
+    Tokenizer=minilm_engine.tokenizer_type()
     for name,expected in FILES.items():
+        if minilm_engine.BUNDLED and name == MODEL:
+            continue  # MiniLMSession checks the exact graph hash before loading it.
         if checksum(folder/Path(name).name)!=expected:
             raise ValueError('模型文件校验失败，'+install_hint())
     tokenizer=Tokenizer.from_file(str(folder/'tokenizer.json'))
@@ -62,10 +64,7 @@ def load_encoder(folder):
     padding=tokenizer.padding or {}
     pad=padding.get('pad_token') or ('[PAD]' if tokenizer.token_to_id('[PAD]') is not None else '<pad>')
     tokenizer.enable_padding(pad_id=tokenizer.token_to_id(pad),pad_token=pad)
-    options=ort.SessionOptions()
-    options.intra_op_num_threads=min(4,os.cpu_count() or 1)
-    options.inter_op_num_threads=1
-    session=ort.InferenceSession(str(folder/'model_quantized.onnx'),options,providers=['CPUExecutionProvider'])
+    session=minilm_engine.session(folder/'model_quantized.onnx')
     return tokenizer,session
 
 
@@ -93,7 +92,7 @@ def query_vector(encode,folder,query):
 
 @lru_cache(maxsize=1)
 def splitter(folder):
-    from tokenizers import Tokenizer
+    Tokenizer=minilm_engine.tokenizer_type()
     path=folder/'tokenizer.json'
     if checksum(path)!=FILES['tokenizer.json']:
         raise ValueError('分词器文件校验失败，'+install_hint())

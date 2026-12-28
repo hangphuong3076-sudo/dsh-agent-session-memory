@@ -74,6 +74,7 @@ class InstallStateFile(unittest.TestCase):
                 (folder / 'install-state.json').write_text(json.dumps({'state': 'other', 'message': 'x'}), encoding='utf-8')
                 self.assertIsNone(index_admin.model_info()['install'])
 
+    @patch('minilm_engine.BUNDLED',False)  # fallback for platforms without the bundled CPU runtime
     def test_installer_records_each_stage_and_a_pip_failure(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
@@ -85,25 +86,26 @@ class InstallStateFile(unittest.TestCase):
                 seen.append(name)
                 original(path, name, message)
 
-            def ok(command, capture=False):
+            def ok(command, capture=False, *, track=None):
                 return (0,'') if capture else 0
 
-            def pip_fails(command, capture=False):
+            def pip_fails(command, capture=False, *, track=None):
                 return (0,'') if capture else 1 if 'pip' in command else 0
 
             args = ['--folder', str(folder), '--runtime', str(runtime), '--python', sys.executable]
             with patch.object(install_minilm, 'state', record), patch.object(install_minilm, 'run', ok):
                 self.assertEqual(install_minilm.main(args), 0)
-            self.assertEqual(seen, ['downloading', 'installing', 'verifying', 'done'])
+            self.assertEqual(seen, ['downloading', 'installing', 'installing', 'verifying', 'done'])
             self.assertEqual(json.loads((folder / 'install-state.json').read_text(encoding='utf-8'))['state'], 'done')
             seen.clear()
             with patch.object(install_minilm, 'state', record), patch.object(install_minilm, 'run', pip_fails):
                 self.assertEqual(install_minilm.main(args), 1)
-            self.assertEqual(seen, ['downloading', 'installing', 'failed'])
+            self.assertEqual(seen, ['downloading', 'installing', 'installing', 'failed'])
             failed = json.loads((folder / 'install-state.json').read_text(encoding='utf-8'))
             self.assertEqual(failed['state'], 'failed')
             self.assertIn('CPU 推理依赖安装失败', failed['message'])
 
+    @patch('minilm_engine.BUNDLED',False)  # fallback for platforms without the bundled CPU runtime
     def test_installer_rebuilds_a_venv_whose_base_python_was_moved(self):
         with tempfile.TemporaryDirectory() as raw:
             root = Path(raw)
@@ -111,6 +113,8 @@ class InstallStateFile(unittest.TestCase):
             subprocess.run([sys.executable, '-m', 'venv', '--system-site-packages', str(runtime)],
                            check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
             exe = runtime/('Scripts/python.exe' if os.name == 'nt' else 'bin/python')
+            keep = runtime/'local.txt'
+            keep.write_bytes(b'preserved')
             config = runtime/'pyvenv.cfg'
             lines = config.read_text(encoding='utf-8').splitlines()
             config.write_text('\n'.join(['home = '+str(root/'missing-python-home') if line.startswith('home = ') else line
@@ -120,7 +124,7 @@ class InstallStateFile(unittest.TestCase):
             original = install_minilm.run
             calls = []
 
-            def fake(command, capture=False):
+            def fake(command, capture=False, *, track=None):
                 command = [str(part) for part in command]
                 calls.append(command)
                 if str(Path(install_minilm.HERE)/'fetch_minilm.py') in command:
@@ -134,8 +138,9 @@ class InstallStateFile(unittest.TestCase):
             args = ['--folder', str(folder), '--runtime', str(runtime), '--python', sys.executable]
             with patch.object(install_minilm, 'run', fake):
                 self.assertEqual(install_minilm.main(args), 0)
+            self.assertEqual(keep.read_bytes(), b'preserved')
             self.assertEqual([call for call in calls if call[1:3] == ['-m', 'venv']],
-                             [[sys.executable, '-m', 'venv', '--clear', '--system-site-packages', str(runtime)]])
+                             [[sys.executable, '-m', 'venv', '--system-site-packages', str(runtime)]])
             self.assertEqual(subprocess.run([str(exe), '-c', 'import sys'],
                                             stdout=subprocess.PIPE, stderr=subprocess.PIPE).returncode, 0)
 
@@ -143,7 +148,7 @@ class InstallStateFile(unittest.TestCase):
         with tempfile.TemporaryDirectory() as raw:
             folder=Path(raw)/'models'
             args=['--folder',str(folder),'--runtime',str(Path(raw)/'runtime'),'--python',sys.executable]
-            def failed_download(command, capture=False):
+            def failed_download(command, capture=False, *, track=None):
                 return (1,'Download attempt failed: connection refused\n') if capture else 1
             with patch.object(install_minilm,'run',failed_download):
                 self.assertEqual(install_minilm.main(args),1)
@@ -241,7 +246,7 @@ class InstallStateFile(unittest.TestCase):
             lock = folder / '.auto-install.lock'
             held = []
 
-            def ok(command, capture=False):
+            def ok(command, capture=False, *, track=None):
                 held.append(json.loads(lock.read_text(encoding='utf-8')))
                 return (0,'') if capture else 0
 
@@ -255,7 +260,7 @@ class InstallStateFile(unittest.TestCase):
             lock.write_text(json.dumps({'pid': os.getpid()}), encoding='utf-8')
             called = []
 
-            def never(command, capture=False):
+            def never(command, capture=False, *, track=None):
                 called.append(command)
                 return (0,'') if capture else 0
 

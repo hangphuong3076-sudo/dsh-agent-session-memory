@@ -1,14 +1,20 @@
-# 会话汇总 · 玻尔科学空间版 0.15.0
+# 会话汇总 · 玻尔科学空间版 0.17.0
 
 会话汇总是玻尔·科学空间里的对话记忆插件。换了会话或 AI 助手，之前定过的参数、否决过的方案常常找不回来。它在本机为旧会话建索引，输入当时说过的一句话或关键词，就能找到那次讨论并点回原话。点「接着聊」，它把当前要求、已改掉的旧要求和没定的事分开列出，每条附原话，由你勾选后放进聊天输入框，不会自动发送。默认只读取玻尔里已授权的会话，可在设置中加入 Codex、Claude Code、DeepSeek Harness 等来源。索引只存在本机，交给 AI 的内容会遮住能识别的密钥。
 
-**下载**：[scix-agent-session-memory-0.15.0-win-x64.zip](https://github.com/hangphuong3076-sudo/dsh-agent-session-memory/releases/download/v0.15.0/scix-agent-session-memory-0.15.0-win-x64.zip)
+**下载**：`scix-agent-session-memory-0.17.0-win-x64.zip`
 
 这个文件夹只放玻尔专用的部分：入口、授权、面板外壳和打包脚本。检索、比较和交接的代码与 DeepSeek Harness 版共用，在仓库根目录。
 
+## 0.17.0 使用提示
+
+- 「项目」里勾选来源即读取一次。暂停只停止自动更新，手动刷新不会解除暂停。「找会话」和「项目」顶部可直接恢复。暂时无法读取的客户端列在单独的折叠栏，可关联 Markdown 导出目录。
+- 从「更多」、阅读页或「接着聊」选「让 AI 总结」，一次最多五个会话。检查草稿后发送。模型可调用 `memory_read_session` 分页读取选中的已授权会话，按随包的「会话小结」技能整理要求、变更、依据和下一步。发送后，模型提供方可能收到工具返回的历史内容。
+- 搜索无需等待模型。打开设置并点「下载语义模型」。已内置推理引擎和分词器，下载约 135 MB 模型数据后会自动验证。旧版模型通过校验即可复用。
+
 ## 首次使用
 
-1. 在插件管理里添加 `scix-agent-session-memory-0.15.0-win-x64.zip`。
+1. 在插件管理里添加 `scix-agent-session-memory-0.17.0-win-x64.zip`。
 2. 打开一个**本地项目会话**，在会话标题栏点「会话汇总」。
 3. 打开就能看到最近的会话；搜索框输入当时说过的话，或点「接着聊」把要点放进聊天输入框，由你检查后发送。
 没有明确要求或结论的会话，可以点「让 AI 直接读这个会话」。
@@ -19,9 +25,9 @@
 
 ## 安装与宿主说明
 
-目标环境为 Windows x64、玻尔·科学空间 0.11.13（实测 Brain 为 Node 24.22.1）及其托管 CPython 3.12。
+目标环境为 Windows x64、玻尔·科学空间 0.11.15（实测 Brain 为 Node 24.22.1）及其托管 CPython 3.12。
 
-若宿主提示需要重启，请重启玻尔。不要把 ZIP 当成技能文件导入，也不要改动宿主 Python 环境。面板固定属于打开它的会话和项目；切换会话、切换项目或关闭页签会丢弃旧结果和未完成的请求。没有项目目录的会话不打开面板。也可以让当前会话的 Agent 使用六个同名工具：`memory_find_sessions`、`memory_continue_session`、`memory_compare_sessions`、`memory_read_quote`、`memory_search_daily_reports`、`memory_daily_evidence`。
+若宿主提示需要重启，请重启玻尔。不要把 ZIP 当成技能文件导入，也不要改动宿主 Python 环境。面板固定属于打开它的会话和项目；切换会话、切换项目或关闭页签会丢弃旧结果和未完成的请求。没有项目目录的会话不打开面板。也可以让当前会话的 Agent 使用七个同名工具：`memory_find_sessions`、`memory_continue_session`、`memory_compare_sessions`、`memory_read_quote`、`memory_read_session`、`memory_search_daily_reports`、`memory_daily_evidence`。
 
 面板只调用一个 exact 路由：`/api/session-memory.overview`（GET 读取当前会话的项目信息，无 `sessionId` 时为健康检查；POST 为 `{op, …, sessionId}`）。SciX 0.11.13 的普通扩展路由不允许点号，因此不能使用 `/agent-session-memory/api/session-memory.overview`；`/api/…` 下允许该操作名。
 
@@ -44,9 +50,9 @@
 
 ## 运行时与检索能力
 
-- `bohrium/runtime.js` 只通过 `ctx.get('brainPython').resolve({ signal })` 取得托管 Python，并给它 `-s -B`。Python 子进程沿用该工具给出的白名单环境，并只从宿主进程补入代理变量；`BRAIN_AUTH_TOKEN`、`SCIX` 令牌、`BRAIN_KEEP_*` 等不会传入。点击下载时会在插件私有目录创建 venv 并运行 `pip` 安装 CPU 推理依赖；不会修改玻尔托管 Python，也不会运行 `npm install`。
-- 托管 Python 已有 NumPy；ZIP 另外带有 `vendor/` 中的 zstandard、markdown-it-py、mdurl 和 msgpack，因此关键词检索、压缩会话读取和 Markdown 排版无需另装基础依赖。没有 `onnxruntime` 或 `tokenizers` 时，语义检索会降级为关键词并显示原因；模型不是回读原话的前提。可选 CPU 语义依赖固定在 `requirements-optional.txt`（`onnxruntime==1.23.2`、`tokenizers==0.22.1`）。`requirements-dev.txt` 只用于仓库开发测试，不打进 ZIP。
-- **模型按需下载**：DSH auto 模式首次加载会自动下载模型并在插件私有 venv 安装 CPU 运行时（`AGENT_MEMORY_AUTO_MODEL=0` 或“仅关键词”模式可关闭；切回自动向量无需重启）。玻尔不会自动下载；在「设置」中点「下载语义模型」后会显示状态、进度和失败原因，可重试。模型权重保存在插件私有目录；也可自行准备 `model_quantized.onnx` 与 `tokenizer.json`，或设置 `AGENT_MEMORY_MODEL_DIR`。
+- `bohrium/runtime.js` 只通过 `ctx.get('brainPython').resolve({ signal })` 取得托管 Python，并给它 `-s -B`。Python 子进程沿用该工具给出的白名单环境，并只从宿主进程补入代理变量；`BRAIN_AUTH_TOKEN`、`SCIX` 令牌、`BRAIN_KEEP_*` 等不会传入。只使用随包推理组件，不创建虚拟环境，不运行 pip，不修改玻尔托管 Python，也不会运行 `npm install`。
+- 玻尔托管 Python 提供 NumPy。通用 Windows x64 插件已带检索依赖、ONNX Runtime CPU 和分词器。只需在面板下载 MiniLM 模型数据。升级会忽略旧版虚拟环境并复用校验通过的模型，原文件保留以供回退。
+- **模型按需下载**：Windows x64 上 DSH auto 模式首次加载会下载并验证模型（`AGENT_MEMORY_AUTO_MODEL=0` 或“仅关键词”模式可关闭；切回自动向量无需重启）。玻尔不会自动下载；在「设置」中点「下载语义模型」后会显示状态、进度和失败原因，可重试。模型权重保存在插件私有目录；也可自行准备 `model_quantized.onnx` 与 `tokenizer.json`，或设置 `AGENT_MEMORY_MODEL_DIR`。
 - ZIP 带共享 `ui/panel.js`、`host-core.js`、`model-auto.js`（DSH 与玻尔共用的本地模型安装器）、`tool-render.js`、`search-worker.js`、`night-schedule.js`、独立无头的 `headless.js`、`requirements-optional.txt`、全部运行所需 Python 模块、`vendor/`、`dictionary.sqlite`、`DICTIONARY-LICENSE.txt` 和两处 README；不带测试、基准、缓存、私库或构建目录。
 
 ## 无头入口
@@ -72,14 +78,14 @@ asm status --text
 
 ## 已验证与未验证
 
-本仓库的验证使用真实 SciX 0.11.13 Brain 进程加模拟桌面外壳，只使用临时目录里的合成会话：安装 ZIP、激活、返回 `./client`、面板路由、工具、授权切换、停止后无残留进程。**没有**在真实玻尔桌面 UI 中目视验证右栏页签的布局、侧栏菜单或聊天草稿插入；也没有验证真实账号/`brainSessionAccess` 的 `legacySessionIds` 行为、真实签名、商店安装或云端模型。模拟通过不等于真机 UI 验收。
+本版在 0.11.15 验证了离线 CLI 安装、升级、回退、实际组件加载和隔离面板。以下为历史版本记录。旧版使用真实 SciX 0.11.13 Brain 进程加模拟桌面外壳，只使用临时目录里的合成会话：安装 ZIP、激活、返回 `./client`、面板路由、工具、授权切换、停止后无残留进程。**没有**在真实玻尔桌面 UI 中目视验证右栏页签的布局、侧栏菜单或聊天草稿插入；也没有验证真实账号/`brainSessionAccess` 的 `legacySessionIds` 行为、真实签名、商店安装或云端模型。模拟通过不等于真机 UI 验收。
 
 复现：
 
 ```powershell
 python -B -X utf8 scripts/build_client.py --check
 python -B -X utf8 bohrium/build.py --compact
-python -B -X utf8 scripts/isolated.py -- python -B -X utf8 bohrium/verify_harness.py --zip ..\artifacts\bohrium-compact\scix-agent-session-memory-0.15.0-win-x64.zip
+python -B -X utf8 scripts/isolated.py -- python -B -X utf8 bohrium/verify_harness.py --zip ..\artifacts\bohrium-compact\scix-agent-session-memory-0.17.0-win-x64.zip
 ```
 
 `bohrium/build.py` 使用 --compact 时生成本轮候选包，输出到 artifacts\bohrium-compact\。不带该选项时输出到仓库旁的 `artifacts\bohrium\`，使用固定 ZIP 时间（2026-01-01 00:00:00）、固定压缩级别和排序后的文件清单；同一源码重复构建应得到同一 SHA-256。

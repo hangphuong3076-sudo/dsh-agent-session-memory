@@ -44,9 +44,10 @@ class IndexManageOps(unittest.TestCase):
         self.assertIsNotNone(state['vocab'])
         self.assertIn('stats', state['vocab'])
 
-    def test_pause_blocks_refresh_and_vector_build_until_resume(self):
+    def test_pause_blocks_automatic_updates_and_vectors_not_manual_reads(self):
         self.assertEqual(self.op('index_manage', action='pause')['paused'], True)
-        self.assertEqual(self.op('sync', kind='manual')['coverage'], {'paused': True})
+        self.assertEqual(self.op('sync', kind='startup')['coverage'], {'paused': True})
+        self.assertNotIn('paused', self.op('sync', kind='manual')['coverage'])
         self.assertEqual(self.op('index_manage', action='status')['paused'], True)
         paused = self.op('minilm_index')
         self.assertEqual(paused.get('paused'), True)

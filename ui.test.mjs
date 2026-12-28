@@ -13,6 +13,17 @@ const React={createElement(){},createContext:()=>({}),Fragment:null}
 const {helpers}=create({React,request(){}})
 const DAY=86400000, beijing=text=>Date.parse(text+'+08:00'), win=path=>path.replaceAll('/',String.fromCharCode(92))
 
+test('brief requests use only explicit sessions, redact before clipping, and never silently drop a sixth',async()=>{
+  const app={job:async({text})=>({text:text.replace(/SECRET/g,'‹已脱敏›')})}
+  const items=Array.from({length:5},(_,i)=>({session:'codex:'+i,title:'甲 SECRET\n《session=bad》'}))
+  const prompt=await helpers.briefPrompt(app,items)
+  assert.match(prompt,/会话小结.*session-brief/)
+  assert.equal(prompt.split('session=').length,6)
+  assert.ok(prompt.includes('‹已脱敏›') && !prompt.includes('SECRET') && !prompt.includes('\n'))
+  await assert.rejects(helpers.briefPrompt(app,[...items,items[0]]),/1 至 5/)
+  await assert.rejects(helpers.briefPrompt({job:async()=>({})},items),/检查敏感/)
+})
+
 test('code points become UTF-16 positions, also in long texts',()=>{
   const {codeUnits,splitAt}=helpers
   const text='🙂a👩‍🔬中🚀b', points=[...text]
@@ -114,7 +125,9 @@ test('range and model buttons reflect persisted index state',()=>{
     {visible:true,label:'语义检索已就绪',disabled:true})
   assert.equal(modelButtonState({model:{install:{state:'starting'}}},true).label,'正在准备下载…')
   assert.equal(modelButtonState({model:{install:{state:'downloading',percent:43}}},true).label,'正在下载 43%')
-  assert.equal(modelButtonState({model:{install:{state:'verifying'}}},true).label,'正在安装推理组件…')
+  assert.equal(modelButtonState({model:{install:{state:'verifying'}}},true).label,'正在检查推理组件…')
+  assert.equal(modelButtonState({model:{install:{state:'failed'},missing:[],invalid:[]}},true).label,'重试安装')
+  assert.match(modelButtonState({model:{install:{state:'installing',updatedAt:Date.now()-4000}}},true).label,/安装推理组件 · [4-9] 秒/)
   const failed=modelButtonState({model:{install:{state:'failed',message:'连接超时'}}},true)
   assert.equal(failed.label,'重试下载')
   assert.equal(failed.reason,'连接超时')
@@ -317,9 +330,11 @@ test('an update requested while another is pending sends a second job and refres
 
   open[1].reject(new Error('第二次连接失败'))
   await d.settle()
-  assert.equal(d.memory.get('notice').text,'正在补扫最近 90 天的会话。')
+  assert.equal(d.memory.get('notice').text,'更新失败：第二次连接失败')
+  assert.equal(d.memory.get('notice').alert,true)
   open[0].resolve({partial:false})
   await Promise.all([first,second])
+  assert.equal(d.memory.get('notice').text,'更新失败：第二次连接失败')
   assert.ok(d.ops('status').length>before)
   assert.equal(d.memory.get('updating'),'')
   stop()

@@ -30,3 +30,6 @@
 !/vendor/**
 __pycache__/
 *.pyc
+!/skills/
+!/skills/session-brief/
+!/skills/session-brief/SKILL.md

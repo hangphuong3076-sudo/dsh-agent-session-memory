@@ -65,7 +65,7 @@ function acquire(folder) {
       if (held && (alive(Number(held.pid)) || alive(Number(held.childPid)))) return ''
       let fresh = false
       try { fresh = statSync(path).mtimeMs > Date.now() - 5000 } catch {}
-      if (!held && fresh) return ''
+      if (held?.pid == null && held?.childPid == null && fresh) return ''
       try { unlinkSync(path) } catch {}
     }
   }
@@ -82,7 +82,7 @@ function lastLine(text) {
 }
 
 // install-minilm.py starts venv/pip children. Killing only the Python parent would leave them behind.
-function killTree(child, graceMs) {
+function killTree(child, graceMs, jobOwned) {
   return new Promise(resolve => {
     let done = false, hard = null
     const finish = () => {
@@ -99,7 +99,8 @@ function killTree(child, graceMs) {
     if (!Number.isInteger(child.pid) || child.pid <= 0 || child.exitCode !== null || child.signalCode) return
     try {
       if (process.platform === 'win32') {
-        spawnSync('taskkill', ['/pid', String(child.pid), '/t', '/f'], { windowsHide:true, stdio:'ignore', timeout:Math.max(1, graceMs) })
+        if (jobOwned) child.kill()
+        else spawnSync('taskkill', ['/pid', String(child.pid), '/t', '/f'], { windowsHide:true, stdio:'ignore', timeout:Math.max(1, graceMs) })
       } else {
         try { process.kill(-child.pid, 'SIGTERM') } catch { child.kill('SIGTERM') }
         hard = setTimeout(() => {
@@ -129,7 +130,9 @@ export function startModelAuto({ python = 'python', folder, runtime, installer =
   }
 
   try {
-    child = spawnChild(python, ['-B', '-X', 'utf8', installer, '--python', python, '--folder', folder, '--runtime', runtime], {
+    const entry = process.platform === 'win32' && installer !== INSTALLER
+      ? [INSTALLER, '--run-installer', installer] : [installer]
+    child = spawnChild(python, ['-B', '-X', 'utf8', ...entry, '--python', python, '--folder', folder, '--runtime', runtime], {
       windowsHide:true, stdio:['ignore', 'pipe', 'pipe'], detached: process.platform !== 'win32',
       env:{ ...env, PYTHONUTF8:'1', PYTHONIOENCODING:'utf-8', AGENT_MEMORY_INSTALLER_LOCK_HELD:'1' },
     })
@@ -141,7 +144,11 @@ export function startModelAuto({ python = 'python', folder, runtime, installer =
     release(lock)
     return { started:true, done, stop:async () => done }
   }
-  const collect = chunk => { output = (output + chunk.toString()).slice(-4000) }
+  let jobOwned = false
+  const collect = chunk => {
+    output = (output + chunk.toString()).slice(-4000)
+    if (output.includes('MiniLM: job-owned')) jobOwned = true
+  }
   child.stdout?.on('data', collect)
   child.stderr?.on('data', collect)
   child.once('error', error => {
@@ -175,7 +182,7 @@ export function startModelAuto({ python = 'python', folder, runtime, installer =
   const stopOnce = async () => {
     if (settled) return done
     stopped = true
-    await killTree(child, graceMs)
+    await killTree(child, graceMs, jobOwned)
     // A timeout only ends the caller's wait. Only close may release this lock.
     if (!settled) log('模型安装器尚未关闭，保留安装锁，等待退出后再重试。')
     return false

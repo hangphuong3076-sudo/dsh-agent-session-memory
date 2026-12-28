@@ -2,3 +2,9 @@
     - id: agent-session-memory
       name: dsh-agent-session-memory
       config: {}
+    - id: agent-session-memory-skills
+      name: '@deepseek-ai/dsh-skill-filesystem'
+      config:
+        providerName: agent-session-memory
+        bundledSkillDir: !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('dsh-agent-session-memory/package.json')), 'skills')
+        watch: false

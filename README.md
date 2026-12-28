@@ -1,4 +1,4 @@
-# 会话汇总 · Agent Session Memory 0.15.0
+# 会话汇总 · Agent Session Memory 0.17.0
 
 在 DeepSeek Harness 或玻尔·科学空间里，按关键词找回其他 Agent 里讨论过的方案，点回当时的原话，比较两次需求的变化，再生成一份只带确认内容、由你决定是否发送的交接 Markdown。
 
@@ -6,10 +6,17 @@
 
 | 用在哪里 | 下载 | 怎么装 |
 |---|---|---|
-| DeepSeek Harness | [dsh-agent-session-memory-0.15.0.tgz](https://github.com/hangphuong3076-sudo/dsh-agent-session-memory/releases/download/v0.15.0/dsh-agent-session-memory-0.15.0.tgz) | 和 [install-dsh.cmd](https://github.com/hangphuong3076-sudo/dsh-agent-session-memory/releases/download/v0.15.0/install-dsh.cmd) 放在同一文件夹，双击 `install-dsh.cmd`；macOS / Linux 用 [install-dsh.sh](https://github.com/hangphuong3076-sudo/dsh-agent-session-memory/releases/download/v0.15.0/install-dsh.sh) |
-| 玻尔·科学空间 | [scix-agent-session-memory-0.15.0-win-x64.zip](https://github.com/hangphuong3076-sudo/dsh-agent-session-memory/releases/download/v0.15.0/scix-agent-session-memory-0.15.0-win-x64.zip) | 在玻尔的插件管理里添加。介绍和源码在 [`bohrium/`](https://github.com/hangphuong3076-sudo/dsh-agent-session-memory/tree/main/bohrium) |
+| DeepSeek Harness | `dsh-agent-session-memory-0.17.0.tgz` | 和 `install-dsh.cmd` 放在同一文件夹，双击 `install-dsh.cmd`；macOS / Linux 用 `install-dsh.sh` |
+| 玻尔·科学空间 | `scix-agent-session-memory-0.17.0-win-x64.zip` | 在玻尔的插件管理里添加。介绍和源码在 [`bohrium/`](https://github.com/hangphuong3076-sudo/dsh-agent-session-memory/tree/main/bohrium) |
 
 评审意见逐条改了什么、怎么验证的，见[修改说明](https://github.com/hangphuong3076-sudo/dsh-agent-session-memory/blob/main/docs/review-fixes.md)。
+
+## 0.17.0 使用提示
+
+- 「项目」里勾选来源即读取一次。暂停只停止自动更新，手动刷新不会解除暂停。「找会话」和「项目」顶部可直接恢复。暂时无法读取的客户端列在单独的折叠栏，可关联 Markdown 导出目录。
+- 从「更多」、阅读页或「接着聊」选「让 AI 总结」，一次最多五个会话。检查草稿后发送。模型可调用 `memory_read_session` 分页读取选中的已授权会话，按随包的「会话小结」技能整理要求、变更、依据和下一步。发送后，模型提供方可能收到工具返回的历史内容。
+- Windows x64 的玻尔及 DSH 桌面版使用宿主 Python 和 NumPy。插件已内置 ONNX Runtime CPU 1.23.2 与 Tokenizers 0.22.1。首次只下载 MiniLM 权重及分词词表，合计约 135 MB。安装后自动用短文本验证编码，不运行 pip，不再创建或调用旧版私有推理环境。已校验的权重可以复用。没有模型也可正常全文检索。
+- 其他平台保留原有安装方式。以下旧版更新记录中的私有环境步骤仅适用于未使用内置运行库的平台。
 
 ## 首次使用
 
@@ -26,7 +33,7 @@
 - **多窗口与迟到答案互不覆盖。** 每个宿主、接收会话、来源会话有独立身份；比较结果按窗口保存，旧搜索结果晚到不会替换新列表。
 - **生成交接草稿。** 从比较结果或检索结果直接进入，按规则区分用户原话、用户确认、助手建议、工具记录和导出原文；无法证明完成的事项不会写成已完成。当前要求、已被替代的旧要求、待确认事项和冲突分别列出，每条依据都能点回原话。
 - **更稳的引用定位。** 标题或目录命中打开会话总览并标出命中字段；正文命中精确跳到原位置，覆盖长消息、中文、emoji、重复短语、跨页选段和内容已变更；带脱敏内容的引文也可点回原来的消息位置。
-- **哪些地方会遮住密钥？** 工具操作摘要在保存前检查。六个 `memory_*` 工具返回给 AI 的内容、`asm` 命令结果、交接草稿，以及面板「复制原话」「复制」「放进聊天输入框」「让 AI 直接读这个会话」会用 `‹已脱敏›` 遮住能识别的密钥、口令和令牌。引用编号和位置仍可用于核对。
+- **哪些地方会遮住密钥？** 工具操作摘要在保存前检查。七个 `memory_*` 工具返回给 AI 的内容、`asm` 命令结果、交接草稿，以及面板「复制原话」「复制」「放进聊天输入框」「让 AI 直接读这个会话」会用 `‹已脱敏›` 遮住能识别的密钥、口令和令牌。引用编号和位置仍可用于核对。
 - **哪些地方仍能看到原文？** 本机原始会话和索引保留原文。面板中的搜索摘录和「看原话」可能显示原值，直接选中文字按 Ctrl+C、截图和屏幕共享也会带出原文。规则可能漏掉特殊写法，请在粘贴或发送前再次检查。
 - **增量索引和启动性能。** 手动刷新和夜间任务不重复写库；无变更且索引完整时不重复编码。模型缺失、损坏或超时按规则降级为关键词检索。
 - **首次授权自动建库，关键词先生效。** 启动后在后台自动扫描并先开放关键词检索；模型、分词器和 CPU 推理可用时自动分批建立个人向量索引，无需先点手动刷新。模型后装、修复或网络恢复后由后台检测并自动补建，无需重启；重启不重复编码。用户可暂停、继续或切到“仅关键词”；仅关键词模式不自动下载模型，切回自动向量后无需重启即会开始检查/安装。
@@ -69,7 +76,7 @@ sh install-dsh.sh
 也可以在 PowerShell 中手动安装本地包：
 
 ```powershell
-dsh plugin --profile desktop add --offline .\dsh-agent-session-memory-0.15.0.tgz
+dsh plugin --profile desktop add --offline .\dsh-agent-session-memory-0.17.0.tgz
 ```
 
 如需指定自备 Python，可设置 `AGENT_MEMORY_PYTHON`，然后安装基础依赖：
@@ -79,7 +86,7 @@ $env:AGENT_MEMORY_PYTHON = 'C:\path\to\python.exe'
 & $env:AGENT_MEMORY_PYTHON -m pip install -r .\requirements.txt
 ```
 
-**语义检索与本地模型**：DSH 桌面版首次加载后会在后台下载公开的 MiniLM 模型并安装 CPU 推理依赖（约 135 MB；不上传会话，不需要 API Key 或显卡），完成后自动补建语义索引。`AGENT_MEMORY_AUTO_MODEL=0` 或切到“仅关键词”可关闭自动下载；切回自动向量后无需重启。模型安装失败会退避重试。没有模型时，关键词、词典、原话回读、比较和接着聊仍可使用；玻尔版从面板的「设置」下载语义模型，无头模式可运行 `install-minilm.py` 或使用已有环境。
+**语义检索与本地模型**：DSH 桌面版首次加载后会在后台下载公开的 MiniLM 模型并检查 CPU 推理组件（约 135 MB；不上传会话，不需要 API Key 或显卡），完成后自动补建语义索引。`AGENT_MEMORY_AUTO_MODEL=0` 或切到“仅关键词”可关闭自动下载；切回自动向量后无需重启。模型安装失败会退避重试。没有模型时，关键词、词典、原话回读、比较和接着聊仍可使用；玻尔版从面板的「设置」下载语义模型，无头模式可运行 `install-minilm.py` 或使用已有环境。
 
 ### 个人词表
 
@@ -122,11 +129,11 @@ $env:AGENT_MEMORY_PYTHON = 'C:\path\to\python.exe'
 
 玻尔版使用与 DSH 版同一套共享核心（`memory.py`、`index_store.py`、`session_search.py`、`handoff.py`、`statements.py`、`settings.py`、`ui/panel.js`）、同一词典和同一交接规则；`bohrium/` 只包含宿主入口、授权范围适配、运行时和打包，没有第二套检索算法。
 
-- 目标环境：Windows x64、玻尔·科学空间 0.11.13 及其托管 CPython 3.12，至少自带 NumPy。
-- 在玻尔「插件管理」中添加本地插件 `scix-agent-session-memory-0.15.0-win-x64.zip`；若提示需要重启，请重启玻尔。不要把它当技能文件导入，也不要手动改动宿主 Python 环境。
+- 目标环境为 Windows x64、玻尔·科学空间 0.11.15 及其托管 CPython 3.12，至少自带 NumPy。
+- 在玻尔「插件管理」中添加本地插件 `scix-agent-session-memory-0.17.0-win-x64.zip`；若提示需要重启，请重启玻尔。不要把它当技能文件导入，也不要手动改动宿主 Python 环境。
 - 打开一个**本地项目会话**，在会话标题栏点「会话汇总」。面板固定属于打开它的会话和项目；切换会话、项目或关闭页签后不会保留上一个项目的旧结果。
-- 六个 `memory_*` 工具在当前项目会话中同样可用。玻尔版默认只读取宿主当前授权给账户的根会话（经 `brainSessionAccess` 过滤后再 `ingest`），不通过全量扫描 `brain.db` 绕过授权；默认只启用 `bohrium` 来源，其余本地来源需在面板「来源」中显式开启。
-- 详情、数据位置和模拟验证范围见包内 `bohrium/README.md`。**本交付只完成了真实 SciX 0.11.13 Brain 进程加模拟桌面外壳的验证，未在真实玻尔桌面 UI 中做目视/真机验收。**
+- 七个 `memory_*` 工具在当前项目会话中同样可用。玻尔版默认只读取宿主当前授权给账户的根会话（经 `brainSessionAccess` 过滤后再 `ingest`），不通过全量扫描 `brain.db` 绕过授权；默认只启用 `bohrium` 来源，其余本地来源需在面板「来源」中显式开启。
+- 详情和数据位置见包内 bohrium/README.md。0.11.15 的真实 CLI 与合成会话隔离联测通过，未在个人账号的真实桌面中验收。
 
 ## 数据在哪里
 
@@ -145,7 +152,7 @@ $env:AGENT_MEMORY_PYTHON = 'C:\path\to\python.exe'
 安装本地打出的 npm 包后可直接使用 `asm`：
 
 ```powershell
-npm install --global --legacy-peer-deps .\dsh-agent-session-memory-0.15.0.tgz
+npm install --global --legacy-peer-deps .\dsh-agent-session-memory-0.17.0.tgz
 asm recent
 asm search "最近的方案" --text
 asm show <会话ID> --page 2 --text
@@ -197,12 +204,12 @@ node --test headless.test.mjs
 python -B -X utf8 scripts/build_client.py --check
 ```
 
-真实 MiniLM 另用装有 `onnxruntime`/`tokenizers` 的 Python 并通过 `--model` 指定公开模型目录；真实玻尔适配用 `bohrium/verify_harness.py` 在模拟桌面外壳下验证。性能对照、修改前后报告、安装包 SHA-256 与未验证项由本轮交付目录中的报告提供。
+在 Windows x64 直接使用宿主 Python 及内置推理组件。其他平台的真实 MiniLM 测试另用装有 `onnxruntime`/`tokenizers` 的 Python 并通过 `--model` 指定公开模型目录；真实玻尔适配用 `bohrium/verify_harness.py` 在模拟桌面外壳下验证。性能对照、修改前后报告、安装包 SHA-256 与未验证项由本轮交付目录中的报告提供。
 
 ### 依赖声明
 
 - **基础 Python**：DSH 桌面版的 CPython 3.12 自带 NumPy；玻尔托管 CPython 3.12 也提供 NumPy。两个插件包用 `vendor/` 补齐 zstandard、markdown-it-py、mdurl 和 msgpack。自备其他版本的 Python 时，`requirements.txt` 可安装这些基础组件。`peerDependencies` 只声明 DSH 宿主提供的 `@deepseek-ai/dsh-tools`（与玻尔 manifest 一致），没有额外的 npm 运行时 `dependencies`；无头 CLI 不使用该 peer。
-- **可选语义检索**：`requirements-optional.txt` 固定为 `onnxruntime==1.23.2`、`tokenizers==0.22.1`，与 `install-minilm.ps1` 及 DSH 自动安装器的版本一致：
+- **其他平台的可选语义检索依赖**：`requirements-optional.txt` 固定为 `onnxruntime==1.23.2`、`tokenizers==0.22.1`，与 `install-minilm.ps1` 及 DSH 自动安装器的版本一致：
 
   ```powershell
   python -m pip install -r .\requirements-optional.txt
@@ -219,7 +226,7 @@ python -B -X utf8 scripts/build_client.py --check
 ### 跨平台与日志格式
 
 - **路径**：`index_store.path_key/path_name/is_absolute_path` 对 Windows 盘符/UNC/`\\?\` 路径在 Windows 与 POSIX 上用同一 ntpath 规则规范化，原生 POSIX 路径用 `os.path`；项目分组、scope 匹配、目录分类和日报分组共用该规则。真实本机路径读写仍由各平台自身 `pathlib`/`os.path` 完成；`test_round5_platform_log.py` 的跨进程锁用例在 Windows（msvcrt）与 Linux（fcntl）均通过。
-- **自动安装与回退**：DSH 桌面版首次加载（仅 auto 模式）会自动调用 `install-minilm.py`（模型目录默认 `~/.dsh/storages/agent-session-memory/models/minilm-l12-q8`，venv 默认 `~/.dsh/storages/agent-session-memory/minilm-runtime`，均尊重 `AGENT_MEMORY_MODEL_DIR`/既定路径），状态写在模型目录的 `install-state.json`，可从 `index_manage:status` 的 `model.install` 读取。active marker 若带着已死 PID 的 `.auto-install.lock` 会被报告为“自动安装已中断”；模型已 ready 且三个运行时真实 import 成功时残留 active/failed marker 归为 done。`AGENT_MEMORY_AUTO_MODEL=0` 或仅关键词模式可关闭自动下载；失败/首次检查失败按退避在本会话重试（30 s 起、最长 300 s）；`install-minilm.py` 为跨平台实现（创建插件私有 venv、按 `requirements-optional.txt` 安装并校验 import），手动运行会获取与 DSH 控制器相同的 `.auto-install.lock` 并写 `install-state.json`，已有活锁时直接以退出码 2 拒绝且不改动正在安装的 state；DSH 控制器启动的子进程以 `AGENT_MEMORY_INSTALLER_LOCK_HELD=1` 复用控制器已持有的锁。`install-minilm.ps1` 现委托 `install-minilm.py`，因此 Windows PowerShell 手动安装也具备同样的锁、进度与失败状态。玻尔/无头不触发自动下载。
+- **自动安装与回退**：DSH 桌面版首次加载（仅 auto 模式）会自动调用 `install-minilm.py`（模型目录默认 `~/.dsh/storages/agent-session-memory/models/minilm-l12-q8`，其他平台的 venv 默认 `~/.dsh/storages/agent-session-memory/minilm-runtime`，均尊重 `AGENT_MEMORY_MODEL_DIR`/既定路径），状态写在模型目录的 `install-state.json`，可从 `index_manage:status` 的 `model.install` 读取。active marker 若带着已死 PID 的 `.auto-install.lock` 会被报告为“自动安装已中断”；模型已 ready 且三个运行时真实 import 成功时残留 active/failed marker 归为 done。`AGENT_MEMORY_AUTO_MODEL=0` 或仅关键词模式可关闭自动下载；失败/首次检查失败按退避在本会话重试（30 s 起、最长 300 s）；`install-minilm.py` 为跨平台实现（创建插件私有 venv、按 `requirements-optional.txt` 安装并校验 import），手动运行会获取与 DSH 控制器相同的 `.auto-install.lock` 并写 `install-state.json`，已有活锁时直接以退出码 2 拒绝且不改动正在安装的 state；DSH 控制器启动的子进程以 `AGENT_MEMORY_INSTALLER_LOCK_HELD=1` 复用控制器已持有的锁。`install-minilm.ps1` 现委托 `install-minilm.py`，因此 Windows PowerShell 手动安装也具备同样的锁、进度与失败状态。玻尔/无头不触发自动下载。
 - **CI**：`.github/workflows/ci.yml` 的矩阵是 `ubuntu-latest`、`windows-latest`、`macos-latest` × Python 3.11/3.12/3.13 + Node 24；真实模型、Playwright/Chrome/React 未安装时测试明确 skip，不伪造结果。
 - **日志**：`log-format.js` 导出 `formatLog/logRecord/parseLog/logWriter`，固定 `schema=asm.log.v1`、UTC ISO `ts`、`level`、`source`、`event`、`message`，其余字段按名称排序；一条记录一行，换行由 JSON 转义。DSH 用 `dsh`、玻尔用 `bohrium`、无头 JSON 模式用 `headless`；无头 `--text` 的进度和错误使用普通文字。日志只记错误摘要，不写会话正文。`scripts/logs.py normalize <in> [out] [--jsonl]` 把旧 PowerShell `Tee-Object` UTF-16、UTF-8 BOM、CRLF 归一成 UTF-8/LF 并校验 JSONL；`scripts/isolated.py` 的测试日志本来就是 UTF-8/LF。
 
@@ -243,7 +250,7 @@ python -B -X utf8 scripts/build_client.py --check
 按评审意见修改：
 
 - **检索时自动读新会话。** 第一次检索会自动建库；之后检索时会顺带读取新会话，读到了就重新查一遍再回答。面板不等待，先显示已有结果，读完自动刷新。AI 工具最多等 1.5 秒，命令行最多等 4 秒；没有找到时最多等 20 秒。30 秒内读过、而且已经找到结果时，不重复读。直接运行 `memory.py` 检索也会先读取。
-- **没有网页连接也能注册工具。** `index.js` 不再强制依赖 `connection`：无头会话只注册六个检索工具，有网页连接时再挂面板。`package.json` 已声明 `@deepseek-ai/dsh-tools`。
+- **没有网页连接也能注册工具。** `index.js` 不再强制依赖 `connection`：无头会话注册七个检索工具，有网页连接时再挂面板。`package.json` 已声明 `@deepseek-ai/dsh-tools`。
 - **Codex 日志的另一种写法。** 有些日志只在 `response_item` 里保存对话，以前读不到，现在能读；Codex 自动插入的环境说明不算你说的话。升级后会把以前读空的日志自动重读一次。
 - **macOS / Linux。** 新增 `scripts/install-dsh.sh`，系统解释器优先找 `python3`。这两个平台没有真机可测，只验证了脚本逻辑。
 - **许可。** 代码使用 MIT 许可，见 `LICENSE`；词典沿用 CC BY-SA 4.0。

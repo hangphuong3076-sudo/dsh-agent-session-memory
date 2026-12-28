@@ -278,7 +278,7 @@ class Build(Vectors):
         real = patch.object(minilm, 'embed', self.real_embed)
         with real:
             self.assertTrue(minilm.build(self.db)['error'])
-        with real, patch.dict(sys.modules, {'onnxruntime': None}):
+        with real, patch('minilm_engine.BUNDLED',False), patch.dict(sys.modules, {'tokenizers': None, 'onnxruntime': None}):
             self.assertIn('缺少语义检索组件', minilm.build(self.db)['error'])
         (self.home/'model_quantized.onnx').unlink()
         self.assertEqual(minilm.build(self.db), {'error': '未部署本地模型'})

@@ -483,6 +483,10 @@ def record_source(db, source, state, note='', documents=0, failed=0, older=0):
 
 
 def source_enabled(db, source):
+    from extra_sources import DETECTED
+    if source in DETECTED and not db.execute('SELECT 1 FROM archive_folders WHERE source=? LIMIT 1', (source,)).fetchone():
+        # Keep old preferences intact for a future archive, without treating detection as consent or coverage.
+        return False
     row = db.execute('SELECT enabled FROM source_policy WHERE source=?', (source,)).fetchone()
     if row:
         return bool(row[0])
@@ -818,7 +822,7 @@ def index_state(db, frameworks=None):
     older = sum(value for source, value in older_by_source.items()
                 if not source.startswith('folder:') and source_enabled(db, source) and
                 type(value) is int and value > 0)
-    return dict(state=state, revision=int(_meta(db, 'revision', '0') or 0),
+    return dict(state=state, paused=index_admin.paused(db), revision=int(_meta(db, 'revision', '0') or 0),
                 last_success=last_success or None,
                 last_attempt=int(_meta(db, 'last_attempt', '0') or 0) or None,
                 running=run, pending=pending, failed=failed, documents=total,

@@ -19,7 +19,7 @@ const LIMITS = { semantic:20_000, query:60_000, cancel:3_000, first:1_000, suspe
 
 // Repeating these changes nothing, so another process may take over when the first one had to be replaced.
 const REPEATABLE = new Set(['status','overview','reports','report','operations','vectors','segments','locations','evidence','transcript',
-  'project','sources','pair_search','pair_compare','latest_pair','handoff','search','recent','select','quote','compare_choices'])
+  'project','sources','pair_search','pair_compare','latest_pair','handoff','search','recent','select','quote','read_session','compare_choices'])
 const SEMANTIC = new Set(['pair_search','search','segments'])
 const SLOW = '语义检索响应过慢，暂时只用关键词。'
 
@@ -288,7 +288,8 @@ function indexing({ host, hour, limit, clock, tools, open, beforeSync }) {
     if (kind === 'register') for (const folder of folders) job.folders.add(folder)
     const result = attend(job, signal).then(value => {
       // The night was already done. Whoever asked for a scan still needs one.
-      if (joined && value.skipped && kind !== 'nightly') return sync(kind, { signal })
+      if (joined && kind !== 'nightly' && (value.skipped || kind === 'manual' && value.paused))
+        return sync(kind, { signal, authority, folders })
       return joined ? { ...value, joined:true } : value
     })
     advance()
@@ -380,6 +381,7 @@ function indexing({ host, hour, limit, clock, tools, open, beforeSync }) {
         : { op:'sync', kind:job.kind, ...(folders.length && { folders }) })
       looked = clock()
       job.read.resolve(result)
+      if (result.paused || result.coverage?.paused || result.auto_paused) return result
       if (job.light && (host === 'headless' || !result.changed || clock() - encoded < limit.vectors)) return result
       encoded = clock()
       enter('vectors')
@@ -447,10 +449,9 @@ function activate({ host = 'dsh', backend, python = 'python', modelPython, env, 
     if (args.op === 'sync') return sync(args.kind, { folders:args.folders, signal, authority })
     const numbered = args.chat !== undefined && args.seq === undefined
     const wire = { host, ...args, ...(outbound && { outbound:true }), ...(authority !== undefined && { authority }), ...(numbered && { seq:nextSeq() }) }
-    // A conversation from a minute ago counts, too. An AI or the command line waits for what is new, so the reading starts together
-    // with the question. A panel shows what is there, says that it is reading and asks again afterwards.
+    // Check the live pause flag on the search result before launching a reader. A cached flag could
+    // be stale if the user paused in another window.
     const current = fresh && RETRIEVAL.has(args.op) && args.op !== 'vectors', waits = numbered || host === 'headless'
-    let reading = current && waits && readAt ? index.look(authority, limit.renew, readAt) : null
     const result = await requests.answer(wire, signal, numbered, authority)
     readAt = result?.index?.last_success || readAt
     if (args.op === 'set_source' || args.op === 'index_manage' && args.action !== 'status') {
@@ -460,21 +461,21 @@ function activate({ host = 'dsh', backend, python = 'python', modelPython, env, 
     if (args.op === 'register_archive') {
       // The user need not wait for the reading; a failure shows up in status().
       const { folder = args.folder } = result
-      sync('register', { folders:[folder] }).catch(() => {})
+      sync('register', { folders:[folder], authority }).catch(() => {})
       return { ...result, folder, indexing:true }
     }
-    if (!RETRIEVAL.has(args.op)) return result
+    if (!RETRIEVAL.has(args.op) || result?.index?.paused) return result
     const running = result?.index?.running
     // A cold index has never been scanned; a startup scan already in flight is about to change the
     // answer. A manual/nightly/register run is not waited for: the old/updating answer is returned.
-    if (!reading && host !== 'headless' && running?.kind === 'startup'
+    if (host !== 'headless' && running?.kind === 'startup'
         && (args.op === 'pair_search' ? result?.candidates?.length : args.op === 'recent' && result?.sessions?.length)) return result
     const cold = result?.status === 'not_built' && !running
-    if (!cold && (reading || running?.kind !== 'startup')) {
+    if (!cold && running?.kind !== 'startup') {
       if (!current) return result
       const found = (result?.candidates ?? result?.sessions)?.length > 0
       // `again` is longer than a panel takes to ask once more after a reading, so that finding nothing never goes round in circles.
-      reading ??= index.look(authority, found ? limit.renew : limit.again, found ? readAt : 0)
+      const reading = index.look(authority, found ? limit.renew : limit.again, found ? readAt : 0)
       if (!reading) return result
       const pending = { ...result, index:{ ...result.index, running:{ kind:'startup', phase:'scan' } } }
       if (!waits) return pending

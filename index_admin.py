@@ -12,6 +12,7 @@ import sqlite3
 import time
 
 import index_store
+import minilm_engine
 import minilm
 from fetch_minilm import FILES, checksum
 
@@ -25,8 +26,7 @@ def _importable(name):
     if name in _IMPORT_OK:
         return True
     try:
-        import importlib
-        importlib.import_module(name)
+        minilm_engine.probe(name)
     except Exception:
         return False
     _IMPORT_OK.add(name)
@@ -120,8 +120,7 @@ def model_info():
     modules = {}
     for module in ('onnxruntime', 'tokenizers', 'numpy'):
         try:
-            from importlib.util import find_spec
-            modules[module] = find_spec(module) is not None
+            modules[module] = minilm_engine.available(module)
         except (ImportError, ValueError):
             modules[module] = False
     present = dict(modules)
@@ -145,12 +144,14 @@ def model_info():
         if absent: parts.append('缺少 ' + '、'.join(absent))
         if broken: parts.append('无法加载 ' + '、'.join(broken))
         reason = '文件已就绪，但 CPU 推理依赖' + '；'.join(parts)
+        if minilm_engine.BUNDLED:
+            reason += '。请重新安装完整插件，检查宿主 Python 和 Windows x64 运行库。无需重下模型。'
     install = install_state(folder)
     if ready and install and install['state'] != 'done':
         # A ready model wins over a marker left active/failed by a crash or a stop during the tiny
         # ready-before-done window; otherwise the panel would keep showing installation/failure forever.
         install = dict(state='done', message='本地模型与 CPU 推理依赖已就绪', updatedAt=install.get('updatedAt'))
-    return dict(folder=str(folder), ready=bool(ready), missing=missing, invalid=invalid, modules=modules,
+    return dict(folder=str(folder), bundled=minilm_engine.BUNDLED, ready=bool(ready), missing=missing, invalid=invalid, modules=modules,
                 reason=reason, files={Path(name).name: expected for name, expected in FILES.items()},
                 install=install)
 
@@ -212,19 +213,23 @@ def install_state(folder):
             result['percent'] = min(99, int(done * 100 / TOTAL_BYTES))
         lock = Path(folder) / '.auto-install.lock'
         if lock.is_file():
-            held, readable = None, True
             try:
                 held = json.loads(lock.read_text(encoding='utf-8-sig'))
             except (OSError, ValueError, TypeError):
-                readable = False
+                held = None
             pid = held.get('pid') if isinstance(held, dict) else None
-            if (readable and pid is not None and not _pid_alive(pid)):
-                result.update(state='failed', message='模型安装已中断；可稍后重试')
-            elif not readable:
-                try: stale = lock.stat().st_mtime < time.time() - 60
+            child = held.get('childPid') if isinstance(held, dict) else None
+            if not _pid_alive(pid) and not _pid_alive(child):
+                # The writer creates the file before storing the owner. Match the installer's grace period.
+                try: stale = lock.stat().st_mtime < time.time() - 5
                 except OSError: stale = False
-                if stale:
-                    result.update(state='failed', message='模型安装已中断；可稍后重试')
+                if stale or pid is not None or child is not None:
+                    result.update(state='failed', message='模型安装已中断，请重试。')
+        else:
+            try: stale = (Path(folder) / 'install-state.json').stat().st_mtime < time.time() - 60
+            except OSError: stale = True
+            if stale:
+                result.update(state='failed', message='模型安装已中断，请重试。')
     return result
 
 

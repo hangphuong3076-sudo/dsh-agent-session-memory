@@ -4,3 +4,9 @@
       config:
         python: ''
         nightlyHour: 23
+    - id: agent-session-memory-skills
+      name: '@deepseek-ai/dsh-skill-filesystem'
+      config:
+        providerName: agent-session-memory
+        bundledSkillDir: !!js process.getBuiltinModule('node:path').join(process.getBuiltinModule('node:path').dirname(process.getBuiltinModule('node:module').createRequire(baseUrl).resolve('scix-agent-session-memory/package.json')), 'skills')
+        watch: false

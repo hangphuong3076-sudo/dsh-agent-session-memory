@@ -105,7 +105,7 @@ class BohriumPackage(unittest.TestCase):
                                  'bohrium/shell.js', 'host-core.js', 'tool-render.js', 'search-worker.js',
                                  'night-schedule.js', 'memory.py', 'index_store.py', 'extra_sources.py',
                                  'native_sources.py', 'ui/panel.js', 'dictionary.sqlite', 'DICTIONARY-LICENSE.txt',
-                                 'README.md', 'bohrium/README.md', 'cordis.patch.yml'} <= names)
+                                 'README.md', 'bohrium/README.md', 'cordis.patch.yml', 'skills/session-brief/SKILL.md'} <= names)
                 self.assertFalse(any(set(Path(name).parts) & {'tests', 'benchmarks', 'private', 'store', '__pycache__', '.git'}
                                      for name in names))
                 self.assertFalse(any(Path(name).name.startswith('test_') or name.endswith('.test.mjs') for name in names))

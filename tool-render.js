@@ -168,7 +168,17 @@ function compare_choices({ sessions = [], changes = [], change_count, sections =
     ...found, ...(listed.length ? listed : ['两侧都没有提取到可对照的内容。'])]
 }
 
-const RENDER = { search, select, quote, compare_choices, evidence, vectors }
+function read_session(value) {
+  const { page, pages, who, turns = [] } = value
+  return [heading(value), fields(who === 'user' ? '仅用户' : '全部发言', '第 '+page+' 页，共 '+pages+' 页'), RULE,
+    !turns.length && (who === 'user' ? '没有标明为用户的发言，请用 who=all 查看。' : '没有已收录的发言。'),
+    ...turns.flatMap(turn => [
+      fields('第 '+turn.number+' 条', source(turn)), block(turn.text),
+      turn.truncated && '本条已截断，共 '+turn.total_chars+' 字。用 memory_read_quote 传入本会话的 session、本条 reference 和 offset='+turn.end_offset+' 继续读。',
+    ])]
+}
+
+const RENDER = { search, select, quote, compare_choices, evidence, vectors, read_session }
 
 export function renderTool(op, value) {
   if (!Object.hasOwn(RENDER, op) || value === null || typeof value !== 'object') return JSON.stringify(value)

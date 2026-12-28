@@ -347,10 +347,10 @@ def _refresh_project_roots(db):
         db.executemany('INSERT OR REPLACE INTO project_roots(cwd,root) VALUES(?,?)', rows)
 
 
-def refresh(db, root, folders=None, cancelled=None, progress=None, authority=None):
+def refresh(db, root, folders=None, cancelled=None, progress=None, authority=None, manual=False):
     index_store.check_authority(db, authority)
     import index_admin
-    if index_admin.paused(db):
+    if not manual and index_admin.paused(db):
         return {'paused': True}
     if folders is not None:
         folders = [str(Path(folder).expanduser().resolve()) for folder in folders]
@@ -402,7 +402,7 @@ def refresh(db, root, folders=None, cancelled=None, progress=None, authority=Non
             coverage['dsh'] = '未启用'
             report('dsh', 'disabled', '未启用', 0, 0)
         from origins import sync_zcode
-        from native_sources import sync_native
+        from native_sources import sync_native, DETECTED
 
         note = _call_compatible(sync_zcode, db, store_external, index_store.remove_source,
                                 enabled=enabled, report=report)
@@ -415,7 +415,8 @@ def refresh(db, root, folders=None, cancelled=None, progress=None, authority=Non
         if isinstance(native, dict):
             coverage.update(native)
             for source, value in native.items():
-                if source in ('files', 'unreadable_files'):
+                # Detection alone is never an indexed source. Registered folders report their own state.
+                if source in ('files', 'unreadable_files') or source in DETECTED:
                     continue
                 if source not in reported_sources:
                     text = str(value)
@@ -459,14 +460,16 @@ def summarize(db, root, hour, manual=False, cancelled=None, progress=None, autho
     from nightly import BEIJING, run_due
     index_store.check_authority(db, authority)
     import index_admin
-    if index_admin.paused(db):
+    if not manual and index_admin.paused(db):
         return {'paused': True, 'days': 0, 'partial': False, 'failed': []}
     started = datetime.now(BEIJING)
     period = (started.date() if started.hour >= hour else started.date() - timedelta(days=1)).isoformat()
     previous = db.execute('SELECT night FROM summary_snapshot WHERE id=1').fetchone()
     if not manual and previous and previous[0] == period:
         return dict(skipped=True)
-    coverage = refresh(db, root, cancelled=cancelled, progress=progress, authority=authority)
+    coverage = refresh(db, root, cancelled=cancelled, progress=progress, authority=authority, manual=manual)
+    if coverage.get('paused'):
+        return {'paused': True, 'days': 0, 'partial': False, 'failed': []}
     result = run_due(db, root, lambda *_: coverage, project_root_finder(), terms, started,
                      hour=0 if manual else hour, authority=authority)
     snapshot = overview(db, coverage)
@@ -479,7 +482,60 @@ def summarize(db, root, hour, manual=False, cancelled=None, progress=None, autho
     with db:
         db.execute('INSERT OR REPLACE INTO summary_snapshot VALUES(1,?,?)',
                    (json.dumps(snapshot, ensure_ascii=False), night))
+    if index_admin.paused(db):
+        result['auto_paused'] = True
     return result
+
+
+def _indexed_session(db, sid):
+    if not isinstance(sid, str) or not sid.strip():
+        raise ValueError('请提供会话编号')
+    source = db.execute('SELECT * FROM catalog_v5 WHERE sid=? ORDER BY path LIMIT 1', (sid,)).fetchone()
+    if not source:
+        raise ValueError('会话已移除或不可见，请返回列表刷新')
+    return source
+
+
+def session_page(db, args, cancelled=None):
+    """Keep the reader's turn numbers. Only materialize bodies for the requested page."""
+    page, who = args.get('page', 1), args.get('who', 'all')
+    if type(page) is not int or page < 1:
+        raise ValueError('页码从 1 开始，请输入整数')
+    if who not in ('all', 'user'):
+        raise ValueError('发言范围请选择全部（all）或仅用户（user）')
+    sid = args.get('session')
+    source = _indexed_session(db, sid)
+    budget = 8000
+    pages, used, count, chosen = 1, 0, 0, {}
+    rows = db.execute("""SELECT id,role,length(body) AS size FROM messages WHERE path=?
+        AND role IN ('assistant','user','document') ORDER BY id""", (source['path'],))
+    for number, row in enumerate(rows, 1):
+        if cancelled and cancelled():
+            raise RuntimeError('读取已取消')
+        if who == 'user' and row['role'] != 'user':
+            continue
+        size = min(row['size'], budget)
+        if count >= 20 or used + size > budget:
+            pages, used, count = pages + 1, 0, 0
+        if page == pages:
+            chosen[row['id']] = number
+        used += size
+        count += 1
+    if page > pages:
+        raise ValueError(f'页码超出范围，当前共 {pages} 页')
+    turns = []
+    if chosen:
+        marks = ','.join('?' for _ in chosen)
+        for row in db.execute(f"""SELECT id,role,ref,occurred,body FROM messages WHERE path=?
+                AND id IN ({marks}) ORDER BY id""", (source['path'], *chosen)):
+            body = row['body']
+            turns.append(dict(number=chosen[row['id']], role=row['role'], time=row['occurred'],
+                              reference=row['ref'], text=_quote_window(body, 0, budget, args),
+                              truncated=len(body) > budget, end_offset=min(len(body), budget),
+                              total_chars=len(body)))
+    return dict(session=sid, title=source['title'], project=source['cwd'],
+                framework=names(db).get(source['framework'], source['framework']),
+                page=page, pages=pages, who=who, turns=turns)
 
 
 def transcript(db, sid, offset=0, reference=None):
@@ -657,10 +713,13 @@ def _save_selected(db, state, sid, args):
 
 
 def selection(db, chat, args, host='dsh'):
-    state = _receiver_state(db, chat, host)
-    if not state:
+    explicit = args['op'] == 'quote' and 'session' in args
+    state = None if explicit else _receiver_state(db, chat, host)
+    if explicit:
+        sid = args['session']
+    elif not state:
         raise ValueError('请先搜索并从候选中选择会话')
-    if args['op'] == 'select':
+    elif args['op'] == 'select':
         number = args.get('number')
         if type(number) is not int or not 1 <= number <= len(state['ids']):
             raise ValueError('请选择本次结果中的有效序号')
@@ -670,9 +729,7 @@ def selection(db, chat, args, host='dsh'):
         sid = state['selected']
         if not sid:
             raise ValueError('请先选择一个会话')
-    source = db.execute('SELECT * FROM catalog_v5 WHERE sid=? ORDER BY path LIMIT 1', (sid,)).fetchone()
-    if not source:
-        raise ValueError('选择的会话已不可用，请重新搜索')
+    source = _indexed_session(db, sid)
     rows = [dict(reference=row['ref'], role=row['role'], text=row['body'], time=row['occurred'])
             for row in db.execute("SELECT ref,role,body,occurred FROM messages WHERE path=? AND role!='metadata' ORDER BY id",
                                   (source['path'],))]
@@ -918,17 +975,39 @@ def _dispatch(args, db, root, cancelled=None, progress=None):
             stamps[ident] = row['stamp'] if row['stamp'] == row[2] else ''
         return dict(since=since, stamps=stamps)
     if op == 'sources':
+        import index_admin
+        from native_sources import DETECTED, LAYOUTS
+        home = Path(os.environ.get('AGENT_MEMORY_USER_DIR') or Path.home())
+        registered = {r[0] for r in db.execute('SELECT source FROM archive_folders')}
         state = {row['source']: dict(row) for row in db.execute('SELECT * FROM source_state')}
+        labels = names(db)
         sources = []
-        for source in sorted((set(state) | set(names(db))) - {key for key in state if key.startswith('folder:')}):
+        for source in sorted((set(state) | set(labels)) - {key for key in state if key.startswith('folder:')}):
+            if source in DETECTED and source not in registered:
+                label, folder, note = DETECTED[source]
+                if (home / folder).is_dir():
+                    sources.append(dict(source=source, label=label, enabled=False, supported=False,
+                                        state='unsupported', note=note, documents=0, last_success=None, kind='framework'))
+                continue
             row = state.get(source, {})
             if row.get('state') == 'disabled':
                 enabled = False
             else:
                 enabled = index_store.source_enabled(db, source)
             count = db.execute('SELECT count(*) FROM catalog_v5 WHERE framework=?', (source,)).fetchone()[0]
-            sources.append(dict(source=source, label=names(db).get(source, source), enabled=enabled,
-                                state=row.get('state', 'never'), note=row.get('note', ''), documents=count,
+            status, note = row.get('state', 'never'), row.get('note', '')
+            if enabled and not count and status in ('ok', 'absent'):
+                status = 'absent'
+                if source == 'chatgpt' and row.get('state') == 'absent':
+                    note = '没有找到 ChatGPT 的导出文件。请在 ChatGPT 设置里导出数据，下载后解压，再点「导入 ChatGPT 会话」。'
+                elif '早于' not in note:
+                    location = home / LAYOUTS[source][0] if source in LAYOUTS else root if source == 'dsh' else None
+                    if location and not row.get('documents'):
+                        note = '没有找到会话文件，找过的位置：' + str(location)
+                    elif row.get('state') == 'ok':
+                        note = '没有找到可收录的会话。' + note
+            sources.append(dict(source=source, label=labels.get(source, source), enabled=enabled, supported=True,
+                                state=status, note=note, documents=count,
                                 last_success=row.get('succeeded'), kind='framework'))
         folders = []
         for folder, source, label in db.execute('SELECT folder,source,label FROM archive_folders ORDER BY folder'):
@@ -937,7 +1016,7 @@ def _dispatch(args, db, root, cancelled=None, progress=None):
             folders.append(dict(folder=folder, source=source, label=label,
                                 state=row.get('state', 'never'), note=row.get('note', ''),
                                 documents=count, last_success=row.get('succeeded')))
-        return dict(sources=sources, folders=folders)
+        return dict(sources=sources, folders=folders, paused=index_admin.paused(db))
     if op == 'set_source':
         index_store.set_source(db, args.get('source'), args.get('enabled'))
         try:
@@ -965,6 +1044,10 @@ def _dispatch(args, db, root, cancelled=None, progress=None):
                       host=host, seq=args.get('seq'), scope=scope, framework=args.get('framework'),
                       cancelled=cancelled, semantic=args.get('semantic') is not False,
                       authority=authority, personal=args.get('enhance'))
+    if op == 'read_session':
+        if not chat or not args.get('outbound'):
+            raise ValueError('请在当前会话中使用读取工具')
+        return session_page(db, args, cancelled)
     if op in ('select', 'quote'):
         if not chat:
             raise ValueError('当前宿主未传入会话标识。')
@@ -1013,9 +1096,10 @@ def _dispatch(args, db, root, cancelled=None, progress=None):
         kind = args.get('kind', 'manual')
         def sync(report):
             before = index_store.index_state(db)['revision']
-            coverage = refresh(db, root, args.get('folders'), cancelled, report, authority)
+            coverage = refresh(db, root, args.get('folders'), cancelled, report, authority,
+                               manual=kind in ('manual', 'register'))
             index = index_store.index_state(db)
-            return dict(changed=index['revision'] > before, coverage=coverage,
+            return dict(changed=index['revision'] > before, coverage=coverage, auto_paused=index['paused'],
                         partial=bool(index['pending'] or index['failed']), revision=index['revision'])
         return _run_locked(db, kind, sync, cancelled, progress, authority)
     if op in ('manual_refresh', 'nightly'):

@@ -56,6 +56,6 @@ test('the tools register without a web connection, and the panel follows when th
     apply(ctx, {}, () => ({}))
     return { tools:tools.length, routes }
   }
-  assert.deepEqual(run(['tools']), { tools:6, routes:[] })
-  assert.deepEqual(run(['tools', 'connection']), { tools:6, routes:['/api/session-memory.overview'] })
+  assert.deepEqual(run(['tools']), { tools:7, routes:[] })
+  assert.deepEqual(run(['tools', 'connection']), { tools:7, routes:['/api/session-memory.overview'] })
 })

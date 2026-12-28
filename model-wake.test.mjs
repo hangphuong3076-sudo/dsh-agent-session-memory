@@ -10,12 +10,19 @@ test('a model installed after a failed vector run is detected and builds once', 
   try {
     let synced = 0, fail = '未部署本地模型', paused = false
     const host = { status: () => ({ lastResult: { minilm: fail ? { error: fail } : { indexed: 1, encoded: 1 } } }),
-      async sync(kind) { synced++; assert.equal(kind, 'manual'); fail = '' } }
+      async sync(kind) { synced++; assert.equal(kind, 'startup'); fail = '' } }
     const wake = startModelWake(host, { folder, enabled: () => !paused })
     await wake.tick()                    // no model file yet: nothing starts
     assert.equal(synced, 0)
     writeFileSync(join(folder, 'model_quantized.onnx'), 'weights')
     writeFileSync(join(folder, 'tokenizer.json'), 'tokenizer')
+    writeFileSync(join(folder, 'install-state.json'), '{"state":"installing"}')
+    await wake.tick()
+    assert.equal(synced, 0, 'do not rescan during pip installation')
+    writeFileSync(join(folder, 'install-state.json'), '{"state":"failed"}')
+    await wake.tick()
+    assert.equal(synced, 0, 'do not rescan after a failed install')
+    writeFileSync(join(folder, 'install-state.json'), '{"state":"done"}')
     await wake.tick()
     assert.equal(synced, 1)
     await wake.tick()                    // same signature and success: never builds again
