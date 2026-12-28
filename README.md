@@ -6,8 +6,10 @@
 
 | 用在哪里 | 下载 | 怎么装 |
 |---|---|---|
-| DeepSeek Harness | `dsh-agent-session-memory-0.17.0.tgz` | 和 `install-dsh.cmd` 放在同一文件夹，双击 `install-dsh.cmd`；macOS / Linux 用 `install-dsh.sh` |
-| 玻尔·科学空间 | `scix-agent-session-memory-0.17.0-win-x64.zip` | 在玻尔的插件管理里添加。介绍和源码在 [`bohrium/`](https://github.com/hangphuong3076-sudo/dsh-agent-session-memory/tree/main/bohrium) |
+| DeepSeek Harness | [dsh-agent-session-memory-0.17.0.tgz](https://github.com/hangphuong3076-sudo/dsh-agent-session-memory/releases/download/v0.17.0/dsh-agent-session-memory-0.17.0.tgz) | 和 [install-dsh.cmd](https://github.com/hangphuong3076-sudo/dsh-agent-session-memory/releases/download/v0.17.0/install-dsh.cmd) 放在同一文件夹，双击 `install-dsh.cmd`；macOS / Linux 用 [install-dsh.sh](https://github.com/hangphuong3076-sudo/dsh-agent-session-memory/releases/download/v0.17.0/install-dsh.sh) |
+| 玻尔·科学空间 | [scix-agent-session-memory-0.17.0-win-x64.zip](https://github.com/hangphuong3076-sudo/dsh-agent-session-memory/releases/download/v0.17.0/scix-agent-session-memory-0.17.0-win-x64.zip) | 在玻尔的插件管理里添加。介绍和源码在 [`bohrium/`](https://github.com/hangphuong3076-sudo/dsh-agent-session-memory/tree/main/bohrium) |
+
+[查看 0.17.0 发布说明](https://github.com/hangphuong3076-sudo/dsh-agent-session-memory/releases/tag/v0.17.0) · [SHA256SUMS.txt](https://github.com/hangphuong3076-sudo/dsh-agent-session-memory/releases/download/v0.17.0/SHA256SUMS.txt)
 
 评审意见逐条改了什么、怎么验证的，见[修改说明](https://github.com/hangphuong3076-sudo/dsh-agent-session-memory/blob/main/docs/review-fixes.md)。
 

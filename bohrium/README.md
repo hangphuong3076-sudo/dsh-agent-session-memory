@@ -2,7 +2,7 @@
 
 会话汇总是玻尔·科学空间里的对话记忆插件。换了会话或 AI 助手，之前定过的参数、否决过的方案常常找不回来。它在本机为旧会话建索引，输入当时说过的一句话或关键词，就能找到那次讨论并点回原话。点「接着聊」，它把当前要求、已改掉的旧要求和没定的事分开列出，每条附原话，由你勾选后放进聊天输入框，不会自动发送。默认只读取玻尔里已授权的会话，可在设置中加入 Codex、Claude Code、DeepSeek Harness 等来源。索引只存在本机，交给 AI 的内容会遮住能识别的密钥。
 
-**下载**：`scix-agent-session-memory-0.17.0-win-x64.zip`
+**下载**：[scix-agent-session-memory-0.17.0-win-x64.zip](https://github.com/hangphuong3076-sudo/dsh-agent-session-memory/releases/download/v0.17.0/scix-agent-session-memory-0.17.0-win-x64.zip)
 
 这个文件夹只放玻尔专用的部分：入口、授权、面板外壳和打包脚本。检索、比较和交接的代码与 DeepSeek Harness 版共用，在仓库根目录。
 
